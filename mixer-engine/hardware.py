@@ -267,10 +267,70 @@ TALKBACK_UNITY = 3.976353
 
 
 def input_bus_id(input_idx: int) -> int:
-    """Get bus ID for an input channel (state tree index → hardware bus)."""
+    """Get bus ID for an input channel (state tree index → hardware bus).
+
+    Positional fallback only — prefer HardwareRouter._bus_for_input(), which
+    resolves by channel name. See parse_channel_name() for why.
+    """
     if 0 <= input_idx < len(_INPUT_IDX_TO_BUS):
         return _INPUT_IDX_TO_BUS[input_idx]
     return input_idx  # fallback
+
+
+# ── Role-based channel resolution ─────────────────────────────────
+# The bus IDs above are keyed by channel ROLE, but the state tree's channel
+# ORDER differs per device, and _INPUT_IDX_TO_BUS assumes a third order again:
+#
+#   _INPUT_IDX_TO_BUS assumes : Analog, S/PDIF, ADAT,   Virtual, Talkback
+#   Apollo x4 map             : ANALOG 0-3, ADAT 4-11,  S/PDIF 12-13, VIRTUAL 14-21
+#   Apollo x8p map            : ANALOG 0-7, ADAT 8-15,  S/PDIF 16-17, VIRTUAL 18-25
+#
+# So the positional table is wrong on both devices. On the x8p it sends VIRT 1-2
+# (tree 18/19) to bus 0x1C/0x1D = Virtual 5/6, while DAW playback arrives on
+# Virtual 1/2 (0x18/0x19) — the fader moves a silent bus. Resolve from the
+# tree's Name properties instead; the table stays only as a fallback.
+_ADAT_LOW_BASE = 0x0C   # ADAT 1-4
+_ADAT_HIGH_BASE = 0x14  # ADAT 5-8
+
+
+def parse_channel_name(name: str) -> tuple[str, int] | None:
+    """'ANALOG 3' → ('ANALOG', 3). Ordinals are 1-based; L/R map to 1/2.
+
+    Returns None for names with no bus role ('N/A 1', unknown text).
+    """
+    if not isinstance(name, str):
+        return None
+    n = name.strip().upper()
+    if n.startswith("TALKBACK"):
+        return ("TALKBACK", 1)
+    if n.startswith("S/PDIF"):
+        return ("SPDIF", 2 if n.endswith("R") else 1)
+    for kind in ("ANALOG", "ADAT", "VIRTUAL"):
+        if n.startswith(kind):
+            digits = "".join(c for c in n[len(kind):] if c.isdigit())
+            if digits:
+                return (kind, int(digits))
+    return None
+
+
+def role_to_bus(kind: str, ordinal: int) -> int | None:
+    """Map a channel role to its hardware bus ID (see the table above)."""
+    if ordinal < 1:
+        return None
+    if kind == "ANALOG":
+        return 0x00 + (ordinal - 1)
+    if kind == "SPDIF":
+        return 0x08 + (ordinal - 1)
+    if kind == "TALKBACK":
+        return TALKBACK_BUS_START + (ordinal - 1)
+    if kind == "VIRTUAL":
+        return 0x18 + (ordinal - 1)
+    if kind == "ADAT":
+        if 1 <= ordinal <= 4:
+            return _ADAT_LOW_BASE + (ordinal - 1)
+        if 5 <= ordinal <= 8:
+            return _ADAT_HIGH_BASE + (ordinal - 5)
+    return None
 
 # Aux bus IDs: stride of 2 per aux index
 def aux_bus_id(aux_idx: int) -> int:
@@ -1683,7 +1743,104 @@ class HardwareRouter:
         # Rate-limit gain writes to prevent DSP overload.
         self._gain_last: dict[int, tuple[int, float]] = {}  # ch → (db, time)
         self._gain_pending: dict[int, int] = {}  # ch → deferred db value
+        # Channel/output roles, resolved from tree Names on first use. Lazy
+        # because the router may be constructed before the map is loaded.
+        self._input_bus: dict[int, int] | None = None
+        self._out_role: dict[int, str] | None = None
         self._sync_driver_state()
+
+    # ── Role resolution ────────────────────────────────────────────
+
+    def _ensure_roles(self):
+        """Resolve input buses and output roles from tree Names, once."""
+        if self._input_bus is not None:
+            return
+        if not self.state_tree:
+            return  # retry later; no tree yet
+
+        inputs: dict[int, int] = {}
+        outputs: dict[int, str] = {}
+        idx = 0
+        while True:
+            name = self.state_tree.get(f"/devices/0/inputs/{idx}/Name/value")
+            if name is None:
+                break
+            role = parse_channel_name(name)
+            if role:
+                bus = role_to_bus(*role)
+                if bus is not None:
+                    inputs[idx] = bus
+            idx += 1
+
+        idx = 0
+        while True:
+            name = self.state_tree.get(f"/devices/0/outputs/{idx}/Name/value")
+            if name is None:
+                break
+            outputs[idx] = str(name).strip().upper()
+            idx += 1
+
+        if not inputs:
+            log.warning("No input Names in tree — falling back to the positional "
+                        "_INPUT_IDX_TO_BUS table, which is wrong on x4 and x8p. "
+                        "Fader/pan/send writes may target the wrong bus.")
+            return  # leave None so we retry once the tree is populated
+
+        self._input_bus = inputs
+        self._out_role = outputs
+        virt = sorted(i for i, b in inputs.items() if 0x18 <= b <= 0x1F)
+        log.info("Resolved channel roles: %d inputs, %d outputs "
+                 "(virtual inputs %s → bus 0x%02x+, monitor=%s, HP1=%s)",
+                 len(inputs), len(outputs), virt,
+                 inputs[virt[0]] if virt else 0,
+                 self._output_index("MONITOR"), self._output_index("HP 1"))
+
+    def _bus_for_input(self, ch: int) -> int:
+        """Hardware bus for a tree input index, by name where possible."""
+        self._ensure_roles()
+        if self._input_bus is not None:
+            bus = self._input_bus.get(ch)
+            if bus is not None:
+                return bus
+            log.warning("Input %d has no resolved bus role; using positional "
+                        "fallback 0x%02x", ch, input_bus_id(ch))
+        return input_bus_id(ch)
+
+    def _output_index(self, role: str) -> int | None:
+        """Tree index of an output by name, e.g. 'MONITOR', 'HP 1', 'CUE 1'."""
+        self._ensure_roles()
+        if not self._out_role:
+            return None
+        want = role.strip().upper()
+        for idx, name in self._out_role.items():
+            if name == want:
+                return idx
+        return None
+
+    def _output_is(self, ch: int, role: str) -> bool:
+        """True if output index ch plays the named role on this device."""
+        self._ensure_roles()
+        if self._out_role:
+            return self._out_role.get(ch) == role.strip().upper()
+        # No names: fall back to Apollo x4 indices.
+        return {"MONITOR": 18, "HP 1": 19, "HP 2": 20}.get(role.strip().upper()) == ch
+
+    def _cue_index_of(self, ch: int) -> int | None:
+        """0-based CUE bus index if output ch is a CUE output, else None."""
+        self._ensure_roles()
+        if self._out_role:
+            name = self._out_role.get(ch, "")
+            if name.startswith("CUE"):
+                digits = "".join(c for c in name if c.isdigit())
+                if digits:
+                    return int(digits) - 1
+            return None
+        # No names: Apollo x4 layout — 14/15 = CUE1 L/R, 16/17 = CUE2 L/R.
+        if ch in (14, 15):
+            return 0
+        if ch in (16, 17):
+            return 1
+        return None
 
     def _sync_driver_state(self):
         """Read current rate/clock from driver and update state tree."""
@@ -1800,7 +1957,7 @@ class HardwareRouter:
                 any_solo = True
 
         for i, soloed, fader_db, muted in channels:
-            bus = input_bus_id(i)
+            bus = self._bus_for_input(i)
             if muted or (any_solo and not soloed):
                 self.backend.set_bus_fader(bus, 0.0)
             else:
@@ -1918,10 +2075,10 @@ class HardwareRouter:
         - Pan → float coefficient, single sub_param=0 write
         - Solo → recalculates ALL bus gains (batch write)
 
-        Bus IDs: analog 0-3 = 0x0000-0x0003,
-                 digital 4+ = 0x000C + (idx-4)
+        Bus IDs are resolved from the channel's Name (see role_to_bus), not
+        from its tree position — the position differs per device.
         """
-        bus = input_bus_id(ch)
+        bus = self._bus_for_input(ch)
 
         if control in ("FaderLevel", "FaderLevelTapered"):
             if control == "FaderLevelTapered":
@@ -2023,7 +2180,7 @@ class HardwareRouter:
                       path, value, send_idx)
             return
 
-        bus = input_bus_id(ch)
+        bus = self._bus_for_input(ch)
 
         if control in ("Gain", "GainTapered"):
             if control == "GainTapered":
@@ -2061,14 +2218,17 @@ class HardwareRouter:
             MonitorMute:    param=0x03, ch_idx=0, value = 2/0 (NOT 1!)
             DimOn:          param=0x44, ch_idx=0, value = 1/0
 
-        Output 18 = MONITOR (Apollo x4), Output 19 = HP 1.
+        Roles are resolved from output Names, not indices: MONITOR is output 18
+        on the Apollo x4 but 22 on the x8p (whose CUE 1-4 occupy 18-21), so a
+        hardcoded index silently routes monitor writes to a CUE output — or
+        falls through to software-only, updating the tree while the hardware
+        never moves.
         """
-        # CUE outputs (14-15 = CUE1 L/R, 16-17 = CUE2 L/R)
-        # From IOKit mapping: all ch_type=2, ch_idx=0
+        # CUE outputs. From IOKit mapping: all ch_type=2, ch_idx=0
         #   CUE1 MONO=param 0x06 (1/0), CUE1 MIX=param 0x05 (0=on, 2=off)
         #   CUE2 MONO=param 0x08 (1/0), CUE2 MIX=param 0x07 (0=on, 2=off)
-        if ch in (14, 15, 16, 17):
-            cue_idx = 0 if ch in (14, 15) else 1  # CUE1 or CUE2
+        cue_idx = self._cue_index_of(ch)
+        if cue_idx is not None and cue_idx <= 1:
 
             if control == "MixToMono":
                 param = 0x06 if cue_idx == 0 else 0x08
@@ -2131,7 +2291,7 @@ class HardwareRouter:
             log.debug("SET %s = %r (CUE output, unhandled control)", path, value)
             return
 
-        if ch == 18:
+        if self._output_is(ch, "MONITOR"):
             if control in ("CRMonitorLevel", "CRMonitorLevelTapered"):
                 if control == "CRMonitorLevelTapered":
                     hw_value = monitor_tapered_to_hw(float(value))
@@ -2236,10 +2396,10 @@ class HardwareRouter:
                     MONITOR_PARAM["Identify"], hw_value)
                 return
 
-        # Headphone output (ch=19 on Apollo x4)
+        # Headphone output (HP 1 — output 19 on Apollo x4, 23 on x8p)
         # DTrace capture confirmed: HP uses same IOKit path as monitor
         # (ch_type=2, ch_idx=1). HP and monitor are ganged on Apollo x4.
-        if ch == 19:
+        if self._output_is(ch, "HP 1"):
             if control in ("CRMonitorLevel", "CRMonitorLevelTapered"):
                 if control == "CRMonitorLevelTapered":
                     hw_value = monitor_tapered_to_hw(float(value))
@@ -2285,8 +2445,8 @@ class HardwareRouter:
             log.info("HW HP: %s = %r (param not yet mapped)", control, value)
             return
 
-        # Headphone 2 output (ch=20 on Apollo x4)
-        if ch == 20:
+        # Headphone 2 output (HP 2 — output 20 on Apollo x4, 24 on x8p)
+        if self._output_is(ch, "HP 2"):
             if control == "MixInSource":
                 # DTrace-verified: ch_idx=1, p=0x40, CUE1=0/CUE2=1
                 hw_value = HP_SOURCE_MAP.get(str(value).lower(), 0)
