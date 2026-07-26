@@ -17,6 +17,33 @@
   let connState = $derived(getConnectionState());
   let device = $derived(getDeviceInfo());
 
+  // Strips are built from the device's own reported layout — never fixed
+  // indices. An x4 has 4 analog inputs with virtuals at 14-21; an x8p has 8
+  // with virtuals at 18-25, so a hardcoded index silently drives the wrong
+  // hardware channel. See getChannelLayout() in device-store.
+  let layout = $derived(device.layout ?? null);
+
+  let analogStrips = $derived(
+    (layout?.analog ?? []).map((ch, n) => ({ ch, name: `AN ${n + 1}` }))
+  );
+
+  let spdifStrip = $derived(
+    layout?.spdif?.length ? { ch: layout.spdif[0], name: "S/PDIF" } : null
+  );
+
+  // One stereo strip per virtual pair the device advertises (4 pairs on both
+  // current models). ChannelStrip derives its right channel as ch+1, so only
+  // pair up indices that are actually adjacent.
+  let virtualStrips = $derived.by(() => {
+    const v = layout?.virtual ?? [];
+    const pairs = [];
+    for (let n = 0; n + 1 < v.length; n += 2) {
+      if (v[n + 1] !== v[n] + 1) continue;
+      pairs.push({ ch: v[n], name: `VIRT ${n + 1}-${n + 2}` });
+    }
+    return pairs;
+  });
+
   // Connection settings — env default, localStorage overrides, UI inputs override those.
   // VITE_WS_URL format: ws://host:port  (e.g. ws://192.168.1.3:4721)
   function _parseDefault() {
@@ -105,38 +132,45 @@
   <div class="mixer-bottom">
     <!-- Scrollable channel area -->
     <div class="channels-scroll">
-      <div class="strip-group">
-        <div class="group-label">ANALOG</div>
-        <div class="strips">
-          <ChannelStrip name="AN 1" ch={0} level={meters[0]} peak={peaks[0]} />
-          <ChannelStrip name="AN 2" ch={1} level={meters[1]} peak={peaks[1]} />
-          <ChannelStrip name="AN 3" ch={2} level={meters[2]} peak={peaks[2]} />
-          <ChannelStrip name="AN 4" ch={3} level={meters[3]} peak={peaks[3]} />
+      {#if analogStrips.length}
+        <div class="strip-group">
+          <div class="group-label">ANALOG</div>
+          <div class="strips">
+            {#each analogStrips as s, n (s.ch)}
+              <ChannelStrip name={s.name} ch={s.ch}
+                            level={meters[n % meters.length]} peak={peaks[n % peaks.length]} />
+            {/each}
+          </div>
         </div>
-      </div>
+      {/if}
 
-      <div class="strip-group">
-        <div class="group-label">S/PDIF</div>
-        <div class="strips">
-          <ChannelStrip name="S/PDIF" ch={4} stereo level={meters[4]} peak={peaks[4]} />
+      {#if spdifStrip}
+        <div class="strip-group">
+          <div class="group-label">S/PDIF</div>
+          <div class="strips">
+            <ChannelStrip name={spdifStrip.name} ch={spdifStrip.ch} stereo
+                          level={meters[4]} peak={peaks[4]} />
+          </div>
         </div>
-      </div>
+      {/if}
 
-      <div class="strip-group">
-        <div class="group-label">VIRTUAL</div>
-        <div class="strips">
-          <ChannelStrip name="VIRT 1-2" ch={6} stereo level={meters[5]} peak={peaks[5]} />
-          <ChannelStrip name="VIRT 3-4" ch={8} stereo level={meters[6]} peak={peaks[6]} />
+      {#if virtualStrips.length}
+        <div class="strip-group">
+          <div class="group-label">VIRTUAL</div>
+          <div class="strips">
+            {#each virtualStrips as s, n (s.ch)}
+              <ChannelStrip name={s.name} ch={s.ch} stereo
+                            level={meters[(5 + n) % meters.length]}
+                            peak={peaks[(5 + n) % peaks.length]} />
+            {/each}
+          </div>
         </div>
-      </div>
+      {/if}
 
-      <div class="strip-group">
-        <div class="group-label">AUX</div>
-        <div class="strips">
-          <ChannelStrip name="AUX 1" ch={10} stereo level={meters[7]} peak={peaks[7]} />
-          <ChannelStrip name="AUX 2" ch={12} stereo level={meters[7]} peak={peaks[7]} />
-        </div>
-      </div>
+      <!-- AUX strips removed: AUX 1/2 are per-input sends
+           (/devices/0/inputs/<i>/sends/0|1, ID aux1/aux2), not input channels,
+           so the old ch=10/12 strips drove unrelated ADAT inputs on every
+           device. A real sends UI is separate work. -->
     </div>
 
     <!-- Monitor: fixed right, outside scroll -->

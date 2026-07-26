@@ -8,12 +8,19 @@
 <script>
   import Knob from "./Knob.svelte";
   import ToggleButton from "./ToggleButton.svelte";
-  import { getValue, setValue } from "./device-store.svelte.js";
+  import { getValue, setValue, getDeviceInfo } from "./device-store.svelte.js";
 
-  const CHANNELS = [0, 1, 2, 3];
-  // Apollo x4 hardware capability: ch 0-1 = Mic/Line switchable,
-  // ch 2-3 = Line only. HiZ auto-detect works only on ch 0-1.
-  const MIC_LINE_CAPABLE = new Set([0, 1]);
+  // Preamp channels come from the device: the tree reports a preamps/0 node on
+  // exactly the analog inputs (x4: 0-3, x8p: 0-7), so an x8p gets all eight
+  // strips instead of the first four.
+  let CHANNELS = $derived(getDeviceInfo().layout?.preamp ?? [0, 1, 2, 3]);
+
+  // Mic/Line switchability is a hardware fact the tree does NOT expose —
+  // IOType reads "Mic" for every analog input on both the x4 and x8p, so it
+  // can't be used to detect it. Keep the known-safe x4 rule (first two analog
+  // channels switchable, rest line-only) expressed relative to the derived
+  // list; revisit if the daemon ever publishes a capability flag.
+  let MIC_LINE_CAPABLE = $derived(new Set(CHANNELS.slice(0, 2)));
 
   // MIC/LINE, PAD, 48V write daemon state correctly but the ARM MCU does
   // not latch the physical relays yet — tracked in

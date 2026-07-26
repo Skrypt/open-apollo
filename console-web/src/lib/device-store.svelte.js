@@ -14,7 +14,26 @@ const tree = new SvelteMap();
 // Dev-time inspector — open DevTools and type window.__tree.get("...") / .size
 if (typeof window !== "undefined") window.__tree = tree;
 let connectionState = $state("disconnected");
-let deviceInfo = $state({ type: "", name: "", inputs: 0, outputs: 0, preamps: 0 });
+
+// Layout used before any device answers — also what the UI renders while
+// disconnected, so the mixer shows a plausible shape instead of an empty shell.
+// Apollo x4 geometry; replaced by the derived layout on tree:init.
+const FALLBACK_LAYOUT = {
+  analog: [0, 1, 2, 3],
+  adat: [4, 5, 6, 7, 8, 9, 10, 11],
+  spdif: [12, 13],
+  virtual: [14, 15, 16, 17, 18, 19, 20, 21],
+  preamp: [0, 1, 2, 3],
+  talkback: 22,
+  derived: false,
+};
+const FALLBACK_MONITOR = "/devices/0/outputs/18";
+
+let deviceInfo = $state({
+  type: "", name: "", inputs: 0, outputs: 0, preamps: 0,
+  layout: FALLBACK_LAYOUT,
+  monitorPrefix: FALLBACK_MONITOR,
+});
 
 const subscribed = new Set();
 
@@ -23,6 +42,85 @@ const subscribed = new Set();
 export function getTree() { return tree; }
 export function getConnectionState() { return connectionState; }
 export function getDeviceInfo() { return deviceInfo; }
+
+// ── Device layout derivation ────────────────────────────────
+// Channel indices differ per device, so nothing here may hardcode one. The
+// daemon serves a Name for every input and output in tree:init, which is the
+// only reliable source:
+//
+//   x4  : ANALOG 0-3, ADAT 4-11, S/PDIF 12-13, VIRTUAL 14-21, TALKBACK 22
+//   x8p : ANALOG 0-7, ADAT 8-15, S/PDIF 16-17, VIRTUAL 18-25, TALKBACK 26
+//
+// Getting this wrong is silent: a strip bound to the wrong index reads and
+// writes a real channel that simply isn't the one on its label.
+const MONITOR_MARKER = "/CRMonitorLevel/value";
+let _warnedNoNames = false;
+
+/** Input indices grouped by kind, read from /devices/0/inputs/<i>/Name. */
+export function getChannelLayout() {
+  const analog = [], adat = [], spdif = [], virtual = [], preamp = new Set();
+  let talkback = null, named = 0;
+
+  for (const [path, value] of tree) {
+    const pm = path.match(/^\/devices\/0\/inputs\/(\d+)\/preamps\/0\//);
+    if (pm) preamp.add(parseInt(pm[1], 10));
+
+    const m = path.match(/^\/devices\/0\/inputs\/(\d+)\/Name\/value$/);
+    if (!m || typeof value !== "string") continue;
+    const i = parseInt(m[1], 10);
+    const name = value.trim().toUpperCase();
+    named++;
+    if (name.startsWith("ANALOG")) analog.push(i);
+    else if (name.startsWith("ADAT")) adat.push(i);
+    else if (name.startsWith("S/PDIF")) spdif.push(i);
+    else if (name.startsWith("VIRTUAL")) virtual.push(i);
+    else if (name.startsWith("TALKBACK")) talkback = i;
+    // "N/A n" and anything unrecognised is deliberately dropped.
+  }
+
+  if (!named) {
+    if (!_warnedNoNames) {
+      _warnedNoNames = true;
+      console.warn("[store] tree has no input Name properties — using Apollo x4 fallback layout");
+    }
+    return FALLBACK_LAYOUT;
+  }
+
+  const asc = (a, b) => a - b;
+  return {
+    analog: analog.sort(asc),
+    adat: adat.sort(asc),
+    spdif: spdif.sort(asc),
+    virtual: virtual.sort(asc),
+    // Only analog inputs carry preamps (x4: 0-3, x8p: 0-7).
+    preamp: [...preamp].sort(asc),
+    talkback,
+    derived: true,
+  };
+}
+
+/** Output index whose Name matches, e.g. "MONITOR", "HP 1", "CUE 1". */
+export function getOutputIndexByName(name) {
+  const want = name.trim().toUpperCase();
+  for (const [path, value] of tree) {
+    const m = path.match(/^\/devices\/0\/outputs\/(\d+)\/Name\/value$/);
+    if (m && typeof value === "string" && value.trim().toUpperCase() === want) {
+      return parseInt(m[1], 10);
+    }
+  }
+  return null;
+}
+
+/** Path prefix of the control-room monitor output (x4: 18, x8p: 22). */
+export function getMonitorPrefix() {
+  const idx = getOutputIndexByName("MONITOR");
+  if (idx !== null) return `/devices/0/outputs/${idx}`;
+  // No Name properties: fall back to locating the monitor by a control only it has.
+  for (const path of tree.keys()) {
+    if (path.endsWith(MONITOR_MARKER)) return path.slice(0, -MONITOR_MARKER.length);
+  }
+  return FALLBACK_MONITOR;
+}
 
 export function getValue(path) {
   return tree.get(path);
@@ -124,54 +222,57 @@ function _detectDevice() {
     const pm = path.match(/\/inputs\/\d+\/preamps\/(\d+)\//);
     if (pm) preampIdx.add(pm[1]);
   }
+  // Resolved once per tree:init rather than in a $derived — the scan is O(tree)
+  // and the layout only changes when the device does, not when meters tick.
+  const layout = getChannelLayout();
   deviceInfo = {
     type: tree.get("/devices/0/Type/value") || "Apollo",
     name: tree.get("/devices/0/DeviceName/value") || "Apollo x4",
     inputs, outputs,
     preamps: preampIdx.size,
+    layout,
+    monitorPrefix: getMonitorPrefix(),
   };
   console.log("[store] device:", $state.snapshot(deviceInfo), "paths:", tree.size);
+  console.log("[store] layout:", layout.derived ? "derived from tree" : "FALLBACK (x4)",
+              "analog:", layout.analog, "spdif:", layout.spdif,
+              "virtual:", layout.virtual, "preamp:", layout.preamp,
+              "monitor:", deviceInfo.monitorPrefix);
+}
+
+/** Fader/pan/solo/mute/meter paths every input strip needs. */
+function _stripPaths(i) {
+  const inp = `/devices/0/inputs/${i}`;
+  return [
+    `${inp}/Gain/value`, `${inp}/Pan/value`,
+    `${inp}/Solo/value`, `${inp}/Mute/value`,
+    `${inp}/FaderLevelTapered/value`,
+    `${inp}/meters/0/MeterLevel/value`, `${inp}/meters/0/MeterPeakLevel/value`,
+  ];
 }
 
 function _subscribeDefaults() {
-  // Preamp + input channels
-  for (let i = 0; i < 4; i++) {
+  // Every index comes from the derived layout — an x8p has 8 analog inputs and
+  // its virtuals start at 18, so fixed ranges would subscribe the wrong channels.
+  const layout = getChannelLayout();
+
+  // Analog channels: strip + preamp.
+  for (const i of layout.analog) {
     const pre = `/devices/0/inputs/${i}/preamps/0`;
     subscribePaths([
       `${pre}/Gain/value`, `${pre}/48V/value`, `${pre}/Pad/value`,
       `${pre}/LowCut/value`, `${pre}/Phase/value`, `${pre}/InputSource/value`,
     ]);
-    const inp = `/devices/0/inputs/${i}`;
-    subscribePaths([
-      `${inp}/Gain/value`, `${inp}/Pan/value`,
-      `${inp}/Solo/value`, `${inp}/Mute/value`,
-      `${inp}/FaderLevelTapered/value`,
-      `${inp}/IOType/value`,
-      `${inp}/meters/0/MeterLevel/value`, `${inp}/meters/0/MeterPeakLevel/value`,
-    ]);
+    subscribePaths([..._stripPaths(i), `/devices/0/inputs/${i}/IOType/value`]);
   }
-  // S/PDIF (inputs 4-5)
-  for (let i = 4; i < 6; i++) {
-    const inp = `/devices/0/inputs/${i}`;
-    subscribePaths([
-      `${inp}/Gain/value`, `${inp}/Pan/value`,
-      `${inp}/Solo/value`, `${inp}/Mute/value`,
-      `${inp}/FaderLevelTapered/value`,
-      `${inp}/meters/0/MeterLevel/value`, `${inp}/meters/0/MeterPeakLevel/value`,
-    ]);
+
+  // S/PDIF and virtual playback channels: strip only, no preamp.
+  for (const i of [...layout.spdif, ...layout.virtual]) {
+    subscribePaths(_stripPaths(i));
   }
-  // Virtual (inputs 6-13)
-  for (let i = 6; i < 14; i++) {
-    const inp = `/devices/0/inputs/${i}`;
-    subscribePaths([
-      `${inp}/Gain/value`, `${inp}/Pan/value`,
-      `${inp}/Solo/value`, `${inp}/Mute/value`,
-      `${inp}/FaderLevelTapered/value`,
-      `${inp}/meters/0/MeterLevel/value`, `${inp}/meters/0/MeterPeakLevel/value`,
-    ]);
-  }
-  // Monitor
-  const mon = `/devices/0/outputs/18`;
+
+  // Monitor — index varies by device, so derive it from the populated tree
+  const mon = getMonitorPrefix();
   subscribePaths([
     `${mon}/CRMonitorLevelTapered/value`, `${mon}/CRMonitorLevel/value`,
     `${mon}/Mute/value`, `${mon}/MixToMono/value`, `${mon}/DimOn/value`,

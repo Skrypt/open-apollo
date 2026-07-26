@@ -6,9 +6,13 @@
   import Knob from "./Knob.svelte";
   import ToggleButton from "./ToggleButton.svelte";
   import StereoMeter from "./StereoMeter.svelte";
-  import { getValue, setValue } from "./device-store.svelte.js";
+  import { getValue, setValue, getDeviceInfo } from "./device-store.svelte.js";
 
-  const MON = "/devices/0/outputs/18";
+  // Output index differs per device (x4: 18, x8p: 22), so take the prefix the
+  // store resolved from the tree — otherwise every control below reads and
+  // writes a path that doesn't exist on this device and silently does nothing.
+  // Resolved once per tree:init, not rescanned on every meter update.
+  let MON = $derived(getDeviceInfo().monitorPrefix);
 
   // ── Daemon-backed state (read) ──────────────────────────
   let monVol = $derived(getValue(`${MON}/CRMonitorLevelTapered/value`) ?? 0);
