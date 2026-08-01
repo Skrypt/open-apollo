@@ -542,50 +542,71 @@ class MixerDaemon:
         Readback pushes are suppressed for 300ms after a client SET
         to prevent echo/trailing on UI controls.
         """
+        # Output indices are resolved by role, never hardcoded. On an x4
+        # MONITOR/HP 1/HP 2 are 18/19/20, but on an x8p those are CUE 1/2/3 and
+        # MONITOR is 22. Hardcoding 18 here did not merely lose the readback:
+        # CUE 1 does have a MixToMono, so the front-panel MONO button wrote
+        # CUE 1's state into the tree, persisted it, and broadcast it to every
+        # client. Same bug class as _INPUT_IDX_TO_BUS, _handle_output and
+        # _push_defaults_to_hardware -- fixed in those, missed here.
+        mon = hp1 = hp2 = None
+        if self.hw_router:
+            mon = self.hw_router._output_index("MONITOR")
+            hp1 = self.hw_router._output_index("HP 1")
+            hp2 = self.hw_router._output_index("HP 2")
+
         # Monitor level (tapered 0.0-1.0)
-        tapered = rb.get("monitor_level_tapered", 0.0)
-        path = "/devices/0/outputs/18/CRMonitorLevelTapered"
-        if abs(tapered - last_rb.get("monitor_level_tapered", -1)) > 0.002:
-            if not self._readback_suppressed(path):
-                self._push_to_clients(path, tapered)
+        if mon is not None:
+            tapered = rb.get("monitor_level_tapered", 0.0)
+            path = "/devices/0/outputs/%d/CRMonitorLevelTapered" % mon
+            if abs(tapered - last_rb.get("monitor_level_tapered", -1)) > 0.002:
+                if not self._readback_suppressed(path):
+                    self._push_to_clients(path, tapered)
 
-        # Monitor mute
-        mute = rb.get("monitor_mute", False)
-        if mute != last_rb.get("monitor_mute"):
-            self._push_to_clients(
-                "/devices/0/outputs/18/Mute", mute)
+            # Monitor mute
+            mute = rb.get("monitor_mute", False)
+            if mute != last_rb.get("monitor_mute"):
+                self._push_to_clients(
+                    "/devices/0/outputs/%d/Mute" % mon, mute)
 
-        # Monitor dim
-        dim = rb.get("monitor_dim", False)
-        if dim != last_rb.get("monitor_dim"):
-            self._push_to_clients(
-                "/devices/0/outputs/18/DimOn", dim)
+            # Monitor dim
+            dim = rb.get("monitor_dim", False)
+            if dim != last_rb.get("monitor_dim"):
+                self._push_to_clients(
+                    "/devices/0/outputs/%d/DimOn" % mon, dim)
 
-        # HP1 level (tapered 0.0-1.0) — output 19 on Apollo x4
-        hp1_path = "/devices/0/outputs/19/CRMonitorLevelTapered"
-        hp1_tap = rb.get("hp1_level_tapered", 0.0)
-        if abs(hp1_tap - last_rb.get("hp1_level_tapered", -1)) > 0.002:
-            if not self._readback_suppressed(hp1_path):
-                self._push_to_clients(hp1_path, hp1_tap)
+            # Monitor mono
+            mono = rb.get("monitor_mono", False)
+            if mono != last_rb.get("monitor_mono"):
+                self._push_to_clients(
+                    "/devices/0/outputs/%d/MixToMono" % mon, mono)
 
-        # HP2 level (tapered 0.0-1.0) — output 20 on Apollo x4
-        hp2_path = "/devices/0/outputs/20/CRMonitorLevelTapered"
-        hp2_tap = rb.get("hp2_level_tapered", 0.0)
-        if abs(hp2_tap - last_rb.get("hp2_level_tapered", -1)) > 0.002:
-            if not self._readback_suppressed(hp2_path):
-                self._push_to_clients(hp2_path, hp2_tap)
+        # HP1/HP2 level (tapered 0.0-1.0).
+        # Note these push to a control that does not exist in either device
+        # map: outputs 23/24 (x8p) and 19/20 (x4) carry no CRMonitorLevel*.
+        # _push_to_clients no-ops on an unknown path, so this is inert until a
+        # headphone level control exists -- see the HP level gap in
+        # docs/apollo-console-gaps.md.
+        if hp1 is not None:
+            hp1_path = "/devices/0/outputs/%d/CRMonitorLevelTapered" % hp1
+            hp1_tap = rb.get("hp1_level_tapered", 0.0)
+            if abs(hp1_tap - last_rb.get("hp1_level_tapered", -1)) > 0.002:
+                if not self._readback_suppressed(hp1_path):
+                    self._push_to_clients(hp1_path, hp1_tap)
 
-        # Monitor mono
-        mono = rb.get("monitor_mono", False)
-        if mono != last_rb.get("monitor_mono"):
-            self._push_to_clients(
-                "/devices/0/outputs/18/MixToMono", mono)
+        if hp2 is not None:
+            hp2_path = "/devices/0/outputs/%d/CRMonitorLevelTapered" % hp2
+            hp2_tap = rb.get("hp2_level_tapered", 0.0)
+            if abs(hp2_tap - last_rb.get("hp2_level_tapered", -1)) > 0.002:
+                if not self._readback_suppressed(hp2_path):
+                    self._push_to_clients(hp2_path, hp2_tap)
 
-        # Talkback active
+        # Talkback active. The device-level path, not an outputs/<n> one:
+        # TalkbackOn is not an output control on either device, so the previous
+        # /devices/0/outputs/18/TalkbackOn landed nowhere.
         talkback = rb.get("talkback_active", False)
         if talkback != last_rb.get("talkback_active"):
-            self._push_to_clients(
-                "/devices/0/outputs/18/TalkbackOn", talkback)
+            self._push_to_clients("/TalkbackOn", talkback)
 
         # Preamp gain readback — 4 individual channels.
         # rb_data[3]: ch0=[7:0], ch1=[15:8], ch2=[23:16], ch3=[31:24]

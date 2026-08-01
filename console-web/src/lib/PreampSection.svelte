@@ -1,6 +1,7 @@
 <!--
-  Preamp control section — real daemon-backed for Apollo x4.
-  4 preamp channels. MIC/LINE toggle on inputs 1-2 only (hardware-gated).
+  Preamp control section — real daemon-backed.
+  Channel count comes from the device map (x4: 4, x8p: 8); MIC/LINE is
+  available on all of them, Hi-Z only on the first two.
   HiZ is hardware auto-detect (1/4" TRS plug on ch 0-1) — not surfaced here:
   daemon readback decoder doesn't publish bit 24, so any indicator would
   silently go stale. Add when daemon plumbing lands.
@@ -15,12 +16,16 @@
   // strips instead of the first four.
   let CHANNELS = $derived(getDeviceInfo().layout?.preamp ?? [0, 1, 2, 3]);
 
-  // Mic/Line switchability is a hardware fact the tree does NOT expose —
-  // IOType reads "Mic" for every analog input on both the x4 and x8p, so it
-  // can't be used to detect it. Keep the known-safe x4 rule (first two analog
-  // channels switchable, rest line-only) expressed relative to the derived
-  // list; revisit if the daemon ever publishes a capability flag.
-  let MIC_LINE_CAPABLE = $derived(new Set(CHANNELS.slice(0, 2)));
+  // Every preamp channel is Mic/Line switchable on both devices. The device's
+  // own routing table names them: x4 is MIC/LINE/HIZ 1-2 + MIC/LINE 3-4, x8p is
+  // MIC/LINE/HIZ 1-2 + MIC/LINE 3-8. Only the first two add Hi-Z.
+  //
+  // This used to be CHANNELS.slice(0, 2), which conflated Hi-Z capability with
+  // Mic/Line capability and rendered a *disabled* button reading "LINE" for
+  // every other channel. On an x8p the rear inputs boot to Mic — the daemon
+  // writes MicLine=0 at init — so the UI asserted the opposite of the truth and
+  // a 1/4" source read as silence with no control to fix it.
+  let MIC_LINE_CAPABLE = $derived(new Set(CHANNELS));
 
   // MIC/LINE, PAD, 48V write daemon state correctly but the ARM MCU does
   // not latch the physical relays yet — tracked in
@@ -54,11 +59,11 @@
   function lowCutFor(ch) { return getValue(preampPath(ch, "LowCut")) ?? false; }
 
   // IOType lives at /devices/0/inputs/{ch}/IOType — string "Mic"|"Line"|"Dante".
-  // On ch 2-3 the device always reports "Line" and ignores writes.
+  // Defaults to Mic, which is what the rear combo inputs actually boot to.
   function ioTypeFor(ch) { return getValue(inputPath(ch, "IOType")) ?? "Mic"; }
   function isLine(ch)    { return String(ioTypeFor(ch)).toLowerCase() === "line"; }
   function writeIOType(ch, next) {
-    // Only ch 0-1 are switchable; ch 2-3 daemon ignores but don't even send.
+    // Non-preamp inputs have no IOType to switch; the daemon drops them too.
     if (!MIC_LINE_CAPABLE.has(ch)) return;
     setValue(inputPath(ch, "IOType"), next ? "Line" : "Mic");
   }

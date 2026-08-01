@@ -231,7 +231,8 @@ APOLLO_X4_HW_IDS = {
 }
 # Inputs 4+ are S/PDIF, ADAT, Virtual — no preamps, no hwID needed.
 HW_ID_STRIDE = 0x0800
-MAX_PREAMP_CHANNELS = 4  # Apollo x4; other models vary
+MAX_PREAMP_CHANNELS = 4  # fallback only; HardwareRouter._preamp_count() derives
+                         # the real count from the device map (x4: 4, x8p: 8)
 
 # ── Bus ID Mapping (from IOKit SEL130 capture + hw probe, Apollo x4) ──
 # Bus IDs identify mixer bus channels for SetMixerBusParam (SEL130).
@@ -428,11 +429,26 @@ DRIVER_PARAM_SAMPLE_RATE = 0
 DRIVER_PARAM_CLOCK_SOURCE = 1
 DRIVER_PARAM_TRANSPORT_RUNNING = 2  # Read-only
 
+# Tree value -> driver clock_source. Keys must match the device map's
+# /ClockSource enum verbatim: the x4 offers ['Internal','S/PDIF'] and the x8p
+# ['Internal','Word Clock','ADAT'], so both spellings of word clock are here.
+#
+# Internal is 0x0C, not 0. The driver is explicit about why
+# (driver/ua_audio.c:4228-4231): "Use source=0xC for internal clock - enables
+# DSP processing after transport start. UA_CLOCK_INTERNAL (0) doesn't get FPGA
+# ack." Every driver path that sets it uses 0xC (ua_audio.c:1735, :2291,
+# :4230). Sending 0 from here loses the FPGA ack and DSP processing.
+#
+# The non-internal encodings are unverified: driver/ua_apollo.h:610-612 marks
+# S/PDIF, ADAT and word clock as "Placeholder - verify on HW". They are kept
+# so the value at least reaches the driver rather than being dropped, but
+# selecting one is not known to work.
 CLOCK_SOURCE_MAP = {
-    "Internal": 0,
-    "S/PDIF": 1,
-    "ADAT": 2,
-    "WordClock": 3,
+    "Internal": 0x0C,
+    "S/PDIF": 1,        # placeholder encoding, unverified
+    "ADAT": 2,          # placeholder encoding, unverified
+    "Word Clock": 3,    # placeholder encoding, unverified
+    "WordClock": 3,     # accepted spelling; no device map uses it
 }
 VALID_SAMPLE_RATES = {44100, 48000, 88200, 96000, 176400, 192000}
 
@@ -1815,6 +1831,7 @@ class HardwareRouter:
 
         inputs: dict[int, int] = {}
         outputs: dict[int, str] = {}
+        preamps = 0
         idx = 0
         while True:
             name = self.state_tree.get(f"/devices/0/inputs/{idx}/Name/value")
@@ -1825,6 +1842,12 @@ class HardwareRouter:
                 bus = role_to_bus(*role)
                 if bus is not None:
                     inputs[idx] = bus
+            # Count preamps in the same pass. A preamp channel is one the map
+            # gives a preamps/0 node; the x4 has 4 and the x8p 8, which is why
+            # a module-level constant was wrong.
+            if self.state_tree.get(
+                    f"/devices/0/inputs/{idx}/preamps/0/Gain/value") is not None:
+                preamps += 1
             idx += 1
 
         idx = 0
@@ -1843,12 +1866,23 @@ class HardwareRouter:
 
         self._input_bus = inputs
         self._out_role = outputs
+        self._num_preamps = preamps or MAX_PREAMP_CHANNELS
         virt = sorted(i for i, b in inputs.items() if 0x18 <= b <= 0x1F)
-        log.info("Resolved channel roles: %d inputs, %d outputs "
+        log.info("Resolved channel roles: %d inputs, %d outputs, %d preamps "
                  "(virtual inputs %s → bus 0x%02x+, monitor=%s, HP1=%s)",
-                 len(inputs), len(outputs), virt,
+                 len(inputs), len(outputs), self._num_preamps, virt,
                  inputs[virt[0]] if virt else 0,
                  self._output_index("MONITOR"), self._output_index("HP 1"))
+
+    def _preamp_count(self) -> int:
+        """Number of channels with a preamp on this device.
+
+        x4 has 4, x8p has 8. MAX_PREAMP_CHANNELS was a module constant set to
+        the x4 value, so on an x8p every write to preamps 5-8 was dropped while
+        the console still rendered eight live-looking strips.
+        """
+        self._ensure_roles()
+        return getattr(self, "_num_preamps", None) or MAX_PREAMP_CHANNELS
 
     def _bus_for_input(self, ch: int) -> int:
         """Hardware bus for a tree input index, by name where possible."""
@@ -2037,7 +2071,7 @@ class HardwareRouter:
             Mute=0x00  Phase=0x01  48V=0x04  Pad=0x08
             HiZ=0x09   LowCut=0x0A  Gain=0x17
         """
-        if ch >= MAX_PREAMP_CHANNELS:
+        if ch >= self._preamp_count():
             log.debug("SET %s = %r (no preamp for input %d)", path, value, ch)
             return
 
@@ -2192,7 +2226,7 @@ class HardwareRouter:
         if control == "IOType":
             # Mic/Line switching: DTrace-verified, maps to
             # SEL131 ch_type=1 param=0x00, value 1=Line 0=Mic
-            if ch >= MAX_PREAMP_CHANNELS:
+            if ch >= self._preamp_count():
                 log.debug("SET %s = %r (no preamp for input %d)", path, value, ch)
                 return
             hw_value = 1 if str(value).lower() in ("line", "1", "true") else 0
@@ -2394,6 +2428,21 @@ class HardwareRouter:
                 if self._write_level("MONITOR", hw_value, 1):
                     log.info("HW MONITOR: Level raw=%r → %.1f dB → %d (0x%02x)",
                              value, db, hw_value, hw_value)
+                # Mirror the companion representation into the tree. The console
+                # knob writes CRMonitorLevelTapered while the dB readout reads
+                # CRMonitorLevel, and nothing else keeps the two in step -- so
+                # the readout sat at -inf permanently while the knob worked.
+                # notify_hardware=False: the level was just written above, and
+                # re-entering would double-write and fight the rate limiter.
+                if self.state_tree is not None:
+                    if control == "CRMonitorLevelTapered":
+                        other, other_val = "CRMonitorLevel", db
+                    else:
+                        other = "CRMonitorLevelTapered"
+                        other_val = monitor_hw_to_tapered(hw_value)
+                    self.state_tree.set(
+                        "/devices/0/outputs/%d/%s/value" % (ch, other),
+                        other_val, notify_hardware=False)
                 return
 
             if control == "Mute":
