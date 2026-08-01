@@ -154,6 +154,10 @@ class ApolloTray:
         self.menu.append(Gtk.SeparatorMenuItem())
 
         # Actions
+        item_console = Gtk.MenuItem(label='Open Console')
+        item_console.connect('activate', self.on_open_console)
+        self.menu.append(item_console)
+
         item_init = Gtk.MenuItem(label='Initialize Apollo...')
         item_init.connect('activate', self.on_init)
         self.menu.append(item_init)
@@ -255,6 +259,25 @@ class ApolloTray:
 
     def on_stop_daemon(self, _):
         self.run_sudo(['pkill', '-f', 'ua_mixer_daemon'])
+
+    def on_open_console(self, _):
+        """Start the web console if needed and open it in a browser.
+
+        Delegates to scripts/open-apollo-console.sh so the tray and the desktop
+        launcher share one implementation. That script starts only what is not
+        already listening, so repeated clicks just open another tab.
+
+        No sudo: the daemon reads /dev/ua_apollo0, which is world-accessible,
+        and the frontend binds to loopback.
+        """
+        launcher = os.path.join(REPO_ROOT, 'scripts', 'open-apollo-console.sh')
+        if not os.path.exists(launcher):
+            self.show_error(f'Launcher not found: {launcher}')
+            return
+        try:
+            subprocess.Popen(['bash', launcher])
+        except OSError as e:
+            self.show_error(f'Could not start the console: {e}')
 
     def on_reload_pipewire(self, _):
         """Re-run apollo-setup-io to recreate virtual devices."""
