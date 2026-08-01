@@ -12,6 +12,9 @@
   import SettingsPage from "./lib/SettingsPage.svelte";
 
   let showSettings = $state(false);
+  // AUX/CUE sends are hidden by default — same as UA Console's CUES section —
+  // so the default layout stays compact on devices with many channels.
+  let showSends = $state(false);
   import { connectToDaemon, retryConnection, getConnectionState, getDeviceInfo, getValue } from "./lib/device-store.svelte.js";
 
   let connState = $derived(getConnectionState());
@@ -108,6 +111,11 @@
         {/if}
       </span>
     </div>
+    {#if device.sends?.length}
+      <button class="settings-btn" class:active={showSends}
+              onclick={() => showSends = !showSends}
+              title="Show AUX/CUE sends on each channel">SENDS</button>
+    {/if}
     <button class="settings-btn" onclick={() => showSettings = true} title="Settings">SETTINGS</button>
     {#if connState === "disconnected" || connState === "failed"}
       <div class="conn-form">
@@ -137,7 +145,7 @@
           <div class="group-label">ANALOG</div>
           <div class="strips">
             {#each analogStrips as s, n (s.ch)}
-              <ChannelStrip name={s.name} ch={s.ch}
+              <ChannelStrip name={s.name} ch={s.ch} {showSends}
                             level={meters[n % meters.length]} peak={peaks[n % peaks.length]} />
             {/each}
           </div>
@@ -148,7 +156,7 @@
         <div class="strip-group">
           <div class="group-label">S/PDIF</div>
           <div class="strips">
-            <ChannelStrip name={spdifStrip.name} ch={spdifStrip.ch} stereo
+            <ChannelStrip name={spdifStrip.name} ch={spdifStrip.ch} stereo {showSends}
                           level={meters[4]} peak={peaks[4]} />
           </div>
         </div>
@@ -159,7 +167,7 @@
           <div class="group-label">VIRTUAL</div>
           <div class="strips">
             {#each virtualStrips as s, n (s.ch)}
-              <ChannelStrip name={s.name} ch={s.ch} stereo
+              <ChannelStrip name={s.name} ch={s.ch} stereo {showSends}
                             level={meters[(5 + n) % meters.length]}
                             peak={peaks[(5 + n) % peaks.length]} />
             {/each}
@@ -167,10 +175,10 @@
         </div>
       {/if}
 
-      <!-- AUX strips removed: AUX 1/2 are per-input sends
-           (/devices/0/inputs/<i>/sends/0|1, ID aux1/aux2), not input channels,
-           so the old ch=10/12 strips drove unrelated ADAT inputs on every
-           device. A real sends UI is separate work. -->
+      <!-- No AUX strips here: AUX 1/2 are per-input sends
+           (/devices/0/inputs/<i>/sends/0|1, ID aux1/aux2), not input channels.
+           They are exposed per channel via the SENDS toggle above, alongside
+           the CUE sends the device reports. -->
     </div>
 
     <!-- Monitor: fixed right, outside scroll -->
@@ -283,6 +291,10 @@
     letter-spacing: 1px;
     cursor: pointer;
     padding: 4px 12px;
+  }
+  .settings-btn.active {
+    border-color: var(--amber);
+    color: var(--amber);
   }
   .settings-btn:hover {
     color: var(--text-value);

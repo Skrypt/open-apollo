@@ -16,6 +16,9 @@
     label = "",
     format = "number",  // "number" or "pan" (L/C/R)
     showArc = true,     // show the LED arc indicator
+    showValue = true,   // false when the caller renders its own readout
+                        // (e.g. a daemon-reported dB, which is authoritative
+                        // where this component can only interpolate min..max)
     onchange = undefined,  // callback: (normalizedValue) => void
   } = $props();
 
@@ -178,7 +181,9 @@
   </svg>
 
   <!-- Value readout -->
-  <span class="value-readout">{displayValue}{unit && format !== "pan" ? ` ${unit}` : ''}</span>
+  {#if showValue}
+    <span class="value-readout">{displayValue}{unit && format !== "pan" ? ` ${unit}` : ''}</span>
+  {/if}
   {#if label}
     <span class="knob-label">{label}</span>
   {/if}

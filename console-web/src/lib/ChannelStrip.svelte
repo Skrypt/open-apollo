@@ -1,12 +1,13 @@
 <!--
-  Channel strip — daemon-backed fader, pan, mute, solo, meter.
-  Sends + stereo-link deferred (separate plan).
+  Channel strip — daemon-backed fader, pan, mute, solo, meter, AUX/CUE sends.
+  Stereo-link deferred (separate plan).
 -->
 <script>
   import Knob from "./Knob.svelte";
   import Fader from "./Fader.svelte";
   import Meter from "./Meter.svelte";
   import ToggleButton from "./ToggleButton.svelte";
+  import SendsSection from "./SendsSection.svelte";
   import { getValue, setValue } from "./device-store.svelte.js";
 
   let {
@@ -15,6 +16,7 @@
     level = 0,        // fallback meter level (demo mode only)
     peak = 0,         // fallback meter peak (demo mode only)
     stereo = false,
+    showSends = false,
   } = $props();
 
   // Meter values — derive from daemon when ch is set. Stereo strips use
@@ -55,6 +57,9 @@
   }
 
   const storedFader = $derived(maxPair("FaderLevelTapered", 0.75));
+  // Daemon-reported dB for the readout — null in demo mode so Fader falls back
+  // to its own approximation.
+  const storedFaderDb = $derived(chPath ? maxPair("FaderLevel", -144) : null);
   const storedPan = $derived(chPath ? (getValue(`${chPath}/Pan/value`) ?? 0) : null);
   const storedMute = $derived(orPair("Mute"));
   const storedSolo = $derived(orPair("Solo"));
@@ -98,11 +103,17 @@
     <ToggleButton label="M" color="red"   active={mute} onclick={writeMute} />
   </div>
 
+  {#if showSends}
+    <div class="strip-divider"></div>
+    <SendsSection {ch} {stereo} />
+  {/if}
+
   <div class="strip-divider"></div>
 
   <!-- Fader + meter -->
   <div class="fader-with-meter">
-    <Fader color="amber" height={220} value={faderVal} onchange={writeFader} />
+    <Fader color="amber" height={220} value={faderVal} db={storedFaderDb}
+           onchange={writeFader} />
     <Meter level={liveLevel} peak={livePeak} height={220} />
   </div>
 

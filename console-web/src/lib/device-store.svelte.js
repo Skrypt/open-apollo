@@ -99,6 +99,40 @@ export function getChannelLayout() {
   };
 }
 
+/** Send buses this device actually supports, from inputs/<i>/sends/<s>/Name+ID.
+ *
+ * Every input exposes six sends (0,1 = AUX 1/2, 2..5 = CUE 1-4), but a device
+ * only has as many cue buses as CueBusCount reports (2 on x4 and x8p), and the
+ * daemon's _SEND_IDX_TO_SUB only maps sends 0-3 to hardware sub-params. Filter
+ * to what the device really has so the UI never shows dead controls.
+ */
+export function getSendBuses() {
+  // Sends are identical across inputs; read them off the first input that has any.
+  const found = new Map();
+  for (const [path, value] of tree) {
+    const m = path.match(/^\/devices\/0\/inputs\/(\d+)\/sends\/(\d+)\/(Name|ID)\/value$/);
+    if (!m) continue;
+    const sendIdx = parseInt(m[2], 10);
+    const entry = found.get(sendIdx) ?? {};
+    entry[m[3] === "Name" ? "name" : "id"] = value;
+    found.set(sendIdx, entry);
+  }
+  if (!found.size) return [];
+
+  const cueBuses = Number(
+    tree.get("/devices/0/CueBusCount/value") ?? tree.get("/CueBusCount/value") ?? 2
+  );
+
+  const out = [];
+  for (const [idx, { name, id }] of [...found].sort((a, b) => a[0] - b[0])) {
+    if (typeof id !== "string") continue;
+    const cue = id.match(/^cue(\d+)$/);
+    if (cue && Number(cue[1]) > cueBuses) continue;   // bus not present on this device
+    out.push({ idx, id, name: name ?? id.toUpperCase() });
+  }
+  return out;
+}
+
 /** Output index whose Name matches, e.g. "MONITOR", "HP 1", "CUE 1". */
 export function getOutputIndexByName(name) {
   const want = name.trim().toUpperCase();
@@ -225,12 +259,14 @@ function _detectDevice() {
   // Resolved once per tree:init rather than in a $derived — the scan is O(tree)
   // and the layout only changes when the device does, not when meters tick.
   const layout = getChannelLayout();
+  const sends = getSendBuses();
   deviceInfo = {
     type: tree.get("/devices/0/Type/value") || "Apollo",
     name: tree.get("/devices/0/DeviceName/value") || "Apollo x4",
     inputs, outputs,
     preamps: preampIdx.size,
     layout,
+    sends,
     monitorPrefix: getMonitorPrefix(),
   };
   console.log("[store] device:", $state.snapshot(deviceInfo), "paths:", tree.size);
@@ -238,6 +274,7 @@ function _detectDevice() {
               "analog:", layout.analog, "spdif:", layout.spdif,
               "virtual:", layout.virtual, "preamp:", layout.preamp,
               "monitor:", deviceInfo.monitorPrefix);
+  console.log("[store] sends:", sends.map(s => `${s.idx}:${s.name}`).join(", ") || "(none)");
 }
 
 /** Fader/pan/solo/mute/meter paths every input strip needs. */
@@ -247,6 +284,10 @@ function _stripPaths(i) {
     `${inp}/Gain/value`, `${inp}/Pan/value`,
     `${inp}/Solo/value`, `${inp}/Mute/value`,
     `${inp}/FaderLevelTapered/value`,
+    // FaderLevel is the daemon's own dB for the tapered value above. Displayed
+    // verbatim, because a local curve disagrees with what the hardware got
+    // (tapered 0.8 is 1.0 dB, not the +2.4 a linear-ish approximation shows).
+    `${inp}/FaderLevel/value`,
     `${inp}/meters/0/MeterLevel/value`, `${inp}/meters/0/MeterPeakLevel/value`,
   ];
 }
@@ -269,6 +310,20 @@ function _subscribeDefaults() {
   // S/PDIF and virtual playback channels: strip only, no preamp.
   for (const i of [...layout.spdif, ...layout.virtual]) {
     subscribePaths(_stripPaths(i));
+  }
+
+  // AUX/CUE send levels for every channel that gets a strip.
+  const sends = getSendBuses();
+  for (const i of [...layout.analog, ...layout.spdif, ...layout.virtual]) {
+    for (const s of sends) {
+      subscribePaths([
+        `/devices/0/inputs/${i}/sends/${s.idx}/GainTapered/value`,
+        // Gain (dB) is the daemon's own conversion — displayed verbatim so the
+        // readout can't disagree with what the hardware received.
+        `/devices/0/inputs/${i}/sends/${s.idx}/Gain/value`,
+        `/devices/0/inputs/${i}/sends/${s.idx}/Bypass/value`,
+      ]);
+    }
   }
 
   // Monitor — index varies by device, so derive it from the populated tree

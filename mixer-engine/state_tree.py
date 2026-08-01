@@ -331,7 +331,8 @@ class StateTree:
 
     # ── SET ───────────────────────────────────────────────────────────
 
-    def set(self, path: str, value: Any, source_client: str | None = None) -> bool:
+    def set(self, path: str, value: Any, source_client: str | None = None,
+            notify_hardware: bool = True) -> bool:
         """Handle a SET command. Returns True if value was changed.
 
         Args:
@@ -339,6 +340,14 @@ class StateTree:
             value: New value
             source_client: Client ID that initiated the SET (excluded from
                            subscription notifications to prevent echo)
+            notify_hardware: False to record a value the hardware ALREADY has,
+                           without writing it back. Used after device init,
+                           which pushes mutes and levels straight to the
+                           hardware; without this the tree keeps its old values
+                           and the next client SET matching them looks like a
+                           no-op, so the control silently does nothing.
+                           Subscribers are still notified, so clients see the
+                           real device state.
         """
         # Special paths
         if path == "/Sleep":
@@ -368,7 +377,7 @@ class StateTree:
             self._dirty[path] = value
             self._schedule_save()
             # Notify hardware backend
-            if self.on_set:
+            if self.on_set and notify_hardware:
                 self.on_set(path, value)
             # Notify subscribers (exclude originator to prevent echo)
             self._notify_subscribers(path, value, exclude=source_client)

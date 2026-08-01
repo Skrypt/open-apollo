@@ -12,6 +12,9 @@
     color = "amber",
     height = 160,
     onchange = undefined,      // callback: (normalizedValue) => void
+    db = null,                 // authoritative dB from the daemon, if known —
+                               // the local curve below is only an approximation
+                               // and disagrees with the hardware value
   } = $props();
 
   let dragging = $state(false);
@@ -31,15 +34,19 @@
     { db: "−∞",  pct: 0 },
   ];
 
-  // Convert 0-1 value to dB for display
+  // dB readout. Prefer the daemon's own value; fall back to a local
+  // approximation of the taper only when there is no daemon (demo mode).
   let displayDb = $derived.by(() => {
+    if (db !== null && db !== undefined) {
+      if (db <= -96) return "−∞";
+      return db > 0 ? "+" + db.toFixed(1) : db.toFixed(1);
+    }
     if (value < 0.01) return "−∞";
     if (value <= 0.75) {
-      const db = -56 * Math.pow(1 - value / 0.75, 2);
-      return db > -0.5 ? "0.0" : db.toFixed(1);
+      const approx = -56 * Math.pow(1 - value / 0.75, 2);
+      return approx > -0.5 ? "0.0" : approx.toFixed(1);
     }
-    const db = ((value - 0.75) / 0.25) * 12;
-    return "+" + db.toFixed(1);
+    return "+" + (((value - 0.75) / 0.25) * 12).toFixed(1);
   });
 
   function onPointerDown(e) {
