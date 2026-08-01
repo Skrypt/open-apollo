@@ -52,6 +52,24 @@ static bool no_plugins;
 module_param(no_plugins, bool, 0444);
 MODULE_PARM_DESC(no_plugins, "Skip plugin chain entirely (keep ACEFACE)");
 
+/*
+ * Run ua_dsp_configure_modules() after ACEFACE connect.
+ *
+ * That function is the templated reimplementation of the plugin chain: it
+ * builds its own DMA page from the templates in ua_dsp_modules.h instead of
+ * replaying captured ring commands carrying raw Windows physical addresses,
+ * so it needs no firmware blob.  It was declared, defined and then never
+ * called by anything, so it has likely never run on hardware -- hence opt-in.
+ *
+ * Motivation: without it the DSP accepts and acks SEL131 mixer params
+ * (SEQ_RD tracks SEQ_WR) but nothing is audible, because the mixer modules
+ * were never instantiated or wired to the buses.
+ */
+static bool configure_modules;
+module_param(configure_modules, bool, 0444);
+MODULE_PARM_DESC(configure_modules,
+	"Configure DSP mixer modules after ACEFACE connect (experimental)");
+
 /* Forward declarations */
 static void ua_pcie_setup(struct ua_device *ua);
 
@@ -1181,6 +1199,30 @@ post_handshake:
 				if (!no_plugins)
 					dev_info(&ua->pdev->dev,
 						 "plugin chain skipped (clobbers capture)\n");
+
+				/*
+				 * Module configuration is the safe alternative
+				 * to that chain: same SRAM_CFG + DMA header +
+				 * I/O descriptor + SynchProcessing + Routing
+				 * sequence, rebuilt from templates rather than
+				 * replayed, so no Windows physical addresses
+				 * and no missing payload blob.  This is the
+				 * point its own doc comment asks for -- after
+				 * ACEFACE connect and ring init, before
+				 * transport restart.
+				 */
+				if (configure_modules) {
+					int cm_ret;
+
+					cm_ret = ua_dsp_configure_modules(ua);
+					if (cm_ret)
+						dev_warn(&ua->pdev->dev,
+							 "configure_modules failed: %d\n",
+							 cm_ret);
+					else
+						dev_info(&ua->pdev->dev,
+							 "DSP modules configured\n");
+				}
 
 				/*
 				 * Transport start deferred to pcm_prepare.
