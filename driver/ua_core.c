@@ -400,9 +400,42 @@ static int ua_program_registers(struct ua_device *ua)
  * Character device file operations
  * ---------------------------------------------------------------- */
 
+/*
+ * Minor -> device lookup.
+ *
+ * The cdev is no longer embedded in struct ua_device (see the comment on
+ * ua_device.cdev), so container_of() on inode->i_cdev is not available and we
+ * map the minor explicitly.
+ */
+static DEFINE_IDR(ua_minor_idr);
+static DEFINE_MUTEX(ua_minor_lock);
+
+static void ua_device_free(struct kref *kref)
+{
+	struct ua_device *ua = container_of(kref, struct ua_device, kref);
+
+	kfree(ua);
+}
+
 static int ua_open(struct inode *inode, struct file *filp)
 {
-	struct ua_device *ua = container_of(inode->i_cdev, struct ua_device, cdev);
+	struct ua_device *ua;
+
+	/*
+	 * Take a reference for the lifetime of this fd. Without it the struct
+	 * goes away on surprise removal while userspace still has the device
+	 * open, and every later ioctl -- plus release itself -- runs against
+	 * freed memory. Register access stays safe independently via the
+	 * shutdown flag checked in ua_read()/ua_write().
+	 */
+	mutex_lock(&ua_minor_lock);
+	ua = idr_find(&ua_minor_idr, iminor(inode));
+	if (ua)
+		kref_get(&ua->kref);
+	mutex_unlock(&ua_minor_lock);
+
+	if (!ua)
+		return -ENODEV;
 
 	filp->private_data = ua;
 	return 0;
@@ -410,6 +443,10 @@ static int ua_open(struct inode *inode, struct file *filp)
 
 static int ua_release(struct inode *inode, struct file *filp)
 {
+	struct ua_device *ua = filp->private_data;
+
+	if (ua)
+		kref_put(&ua->kref, ua_device_free);
 	return 0;
 }
 
@@ -2647,10 +2684,17 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	struct ua_device *ua;
 	int ret, devno;
 
-	ua = devm_kzalloc(&pdev->dev, sizeof(*ua), GFP_KERNEL);
+	/*
+	 * Not devm_kzalloc: devres frees this the moment the PCI device
+	 * unbinds, but an open fd can outlive a surprise removal and will
+	 * still dereference it (and its cdev kobject) afterwards. Lifetime is
+	 * a kref -- one reference for the driver, one per open fd.
+	 */
+	ua = kzalloc(sizeof(*ua), GFP_KERNEL);
 	if (!ua)
 		return -ENOMEM;
 
+	kref_init(&ua->kref);
 	ua->pdev = pdev;
 	mutex_init(&ua->lock);
 	spin_lock_init(&ua->irq_lock);
@@ -2814,12 +2858,34 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	}
 	ua->dev_id = devno;
 
-	cdev_init(&ua->cdev, &ua_fops);
-	ua->cdev.owner = THIS_MODULE;
-	ret = cdev_add(&ua->cdev, MKDEV(MAJOR(ua_devno), devno), 1);
+	/*
+	 * cdev_alloc() rather than cdev_init() on an embedded field: the
+	 * kobject then owns its own memory and frees itself when the last
+	 * cdev_put() lands, which for an fd still open across a surprise
+	 * removal happens long after this driver is done with the device.
+	 */
+	ua->cdev = cdev_alloc();
+	if (!ua->cdev) {
+		ret = -ENOMEM;
+		goto err_ida;
+	}
+	ua->cdev->ops = &ua_fops;
+	ua->cdev->owner = THIS_MODULE;
+	ret = cdev_add(ua->cdev, MKDEV(MAJOR(ua_devno), devno), 1);
 	if (ret) {
 		dev_err(&pdev->dev, "cdev_add failed: %d\n", ret);
+		kobject_put(&ua->cdev->kobj);
+		ua->cdev = NULL;
 		goto err_ida;
+	}
+
+	/* Publish for ua_open() only once the cdev is live. */
+	mutex_lock(&ua_minor_lock);
+	ret = idr_alloc(&ua_minor_idr, ua, devno, devno + 1, GFP_KERNEL);
+	mutex_unlock(&ua_minor_lock);
+	if (ret < 0) {
+		dev_err(&pdev->dev, "minor idr_alloc failed: %d\n", ret);
+		goto err_cdev;
 	}
 
 	ua->dev = device_create(ua_class, &pdev->dev,
@@ -2828,7 +2894,7 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (IS_ERR(ua->dev)) {
 		ret = PTR_ERR(ua->dev);
 		dev_err(&pdev->dev, "device_create failed: %d\n", ret);
-		goto err_cdev;
+		goto err_idr;
 	}
 
 	/* Initialize audio subsystem (ALSA + DMA) */
@@ -2843,14 +2909,20 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 err_device:
 	device_destroy(ua_class, MKDEV(MAJOR(ua_devno), devno));
+err_idr:
+	mutex_lock(&ua_minor_lock);
+	idr_remove(&ua_minor_idr, devno);
+	mutex_unlock(&ua_minor_lock);
 err_cdev:
-	cdev_del(&ua->cdev);
+	cdev_del(ua->cdev);
 err_ida:
 	ida_free(&ua_ida, devno);
 err_free_irq:
 	free_irq(pci_irq_vector(pdev, 0), ua);
 err_free_irq_vectors:
 	pci_free_irq_vectors(pdev);
+	/* ua is no longer devm-managed — drop the driver's reference. */
+	kref_put(&ua->kref, ua_device_free);
 	return ret;
 }
 
@@ -2916,10 +2988,29 @@ static void ua_remove(struct pci_dev *pdev)
 	/* 8. Release plugin-chain DMA payload buffers */
 	ua_dsp_free_plugin_payloads(ua);
 
-	/* 9. Cleanup chardev and IDA */
+	/*
+	 * 9. Cleanup chardev and IDA.
+	 *
+	 * Order matters. Drop the minor from the IDR first so no new open()
+	 * can find this device, then unpublish the cdev. cdev_del() only
+	 * releases the driver's kobject reference -- any fd still open holds
+	 * its own from cdev_get(), and because the cdev is separately
+	 * allocated its memory now survives until that last cdev_put().
+	 *
+	 * Finally drop the driver's reference on ua_device itself. Open fds
+	 * hold their own, so the struct (and every ua_read/ua_write against
+	 * it, which the shutdown flag has already turned into no-ops) stays
+	 * valid until the last of them is closed.
+	 */
+	mutex_lock(&ua_minor_lock);
+	idr_remove(&ua_minor_idr, ua->dev_id);
+	mutex_unlock(&ua_minor_lock);
+
 	device_destroy(ua_class, MKDEV(MAJOR(ua_devno), ua->dev_id));
-	cdev_del(&ua->cdev);
+	cdev_del(ua->cdev);
 	ida_free(&ua_ida, ua->dev_id);
+
+	kref_put(&ua->kref, ua_device_free);
 }
 
 /* ----------------------------------------------------------------
@@ -3062,6 +3153,9 @@ static void __exit ua_exit(void)
 	pci_unregister_driver(&ua_pci_driver);
 	class_destroy(ua_class);
 	unregister_chrdev_region(ua_devno, UA_MAX_DEVICES);
+	/* Every device unpublished itself in ua_remove(); this frees the
+	 * IDR's own bookkeeping, not any ua_device. */
+	idr_destroy(&ua_minor_idr);
 }
 
 module_init(ua_init);

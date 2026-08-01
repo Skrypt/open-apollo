@@ -14,6 +14,7 @@
 #include <linux/interrupt.h>
 #include <linux/mutex.h>
 #include <linux/cdev.h>
+#include <linux/kref.h>
 #include <linux/completion.h>
 #include <linux/workqueue.h>
 #include <linux/dma-mapping.h>
@@ -816,8 +817,29 @@ struct ua_device {
 	u32 mixer_rb_data[UA_MIXER_RB_WORDS];  /* Cached readback (filled by service loop) */
 	u32 mixer_rb_status;                   /* Cached readback status */
 
-	/* Character device */
-	struct cdev cdev;
+	/* Character device.
+	 *
+	 * The cdev is allocated separately rather than embedded, and this
+	 * struct is kref-counted rather than devm-allocated, because an open
+	 * fd can outlive the device on a Thunderbolt surprise removal.
+	 *
+	 * It used to be "struct cdev cdev" inside a devm_kzalloc'd ua_device.
+	 * cdev_del() in ua_remove() only drops the driver's kobject reference;
+	 * an open fd still holds one from cdev_get(). devres then freed
+	 * ua_device -- and the embedded cdev's kobject with it -- as soon as
+	 * the PCI device unbound. When that fd was finally closed, __fput()
+	 * ran cdev_put() -> kobject_put() on freed memory. Measured
+	 * 2026-08-01: "kobject '(null)' is not initialized, yet kobject_put()
+	 * is being called", refcount_t underflow, list_del corruption, Oops,
+	 * and then every chrdev_open() in the system spinning on cdev_lock
+	 * until the machine was unusable.
+	 *
+	 * __fput() calls f_op->release BEFORE cdev_put, so the cdev must not
+	 * live in memory that ua_release() can free -- hence cdev_alloc(),
+	 * whose kobject frees itself once the last reference is dropped.
+	 */
+	struct cdev *cdev;
+	struct kref kref;
 	struct device *dev;
 	int dev_id;
 
