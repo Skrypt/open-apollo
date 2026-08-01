@@ -1,0 +1,16 @@
+[Unit]
+Description=Apollo hot-plug watcher (rebuild PipeWire graph + mixer daemon)
+After=pipewire.service wireplumber.service
+Wants=pipewire.service wireplumber.service
+
+[Service]
+# Long-running watcher, not a oneshot: it has to see the device leave as well
+# as arrive. See scripts/apollo-hotplug-watch.sh for why this is a user-scope
+# poll rather than a udev rule or a systemd .path unit.
+Type=simple
+ExecStart=%h/repo/open-apollo/scripts/apollo-hotplug-watch.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
