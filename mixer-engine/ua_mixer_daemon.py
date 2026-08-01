@@ -39,7 +39,8 @@ from protocol import (MessageFramer, Command, parse_command, encode_response_byt
 from state_tree import StateTree
 from helper_tree import HelperTree
 from hardware import HardwareBackend, HardwareRouter, preamp_db_to_tapered
-from metering import AlsaMeter, NullMeter, SILENCE_DB
+from metering import (AlsaMeter, MonitorMeter, NullMeter, SILENCE_DB,
+                      find_pipewire_virtual_sinks)
 from bonjour import BonjourAnnouncer
 from ubjson_codec import encode_response as ubjson_encode_response, UbjsonFramer
 
@@ -50,6 +51,8 @@ except ImportError:
     WsServer = None
 
 log = logging.getLogger("ua-mixer-daemon")
+
+_UNSET = object()  # distinct from None, which means "device has no virtual inputs"
 
 # Runtime-only state properties that the real mixer engine provides
 # but aren't in the captured device map JSON.
@@ -157,8 +160,10 @@ class MixerDaemon:
                  helper_port: int = DEFAULT_HELPER_PORT,
                  trace: bool = False,
                  helper_tree: HelperTree | None = None,
-                 metering=None):
+                 metering=None, monitor_meter=None):
         self.state = state
+        self._monitor_meter = monitor_meter
+        self._virtual_base = _UNSET
         self.helper_tree = helper_tree  # Separate tree for 4720 Mixer Helper
         self.hw_router = hw_router
         self.host = host
@@ -313,6 +318,7 @@ class MixerDaemon:
             # state tree defaults to hardware first.
             if self.hw_router and time.monotonic() - self._readback_start_time > 2.0:
                 self.hw_router.flush_pending_gains()
+                self.hw_router.flush_pending_levels()
                 rb = self.hw_router.poll_hw_readback()
                 if rb:
                     self._sync_hw_readback(rb, last_rb)
@@ -435,17 +441,79 @@ class MixerDaemon:
             'prop': prop,
         }
 
+    def _virtual_base_index(self):
+        """Index of VIRTUAL 1 in /devices/0/inputs, or None if there is none.
+
+        Must be this namespace, not /inputroutes: meter paths are
+        /devices/0/inputs/N/meters/..., and the two disagree because
+        /devices/0/inputs includes S/PDIF while /inputroutes does not. On an
+        x8p VIRTUAL 1 is 18 here (8 analog + 8 ADAT + 2 S/PDIF) but 16 there.
+        Derived rather than hardcoded, since the x4 has a different geometry.
+        """
+        if self._virtual_base is not _UNSET:
+            return self._virtual_base
+
+        self._virtual_base = None
+        n = 0
+        while True:
+            name = self.state.get('/devices/0/inputs/%d/Name/value' % n)
+            if name is None:
+                break
+            if str(name).strip().upper() == 'VIRTUAL 1':
+                self._virtual_base = n
+                break
+            n += 1
+        if self._virtual_base is not None:
+            log.info("Virtual input meters: VIRTUAL 1-8 at inputs %d-%d",
+                     self._virtual_base, self._virtual_base + 7)
+        return self._virtual_base
+
+    def _virtual_meter_slot(self, channel):
+        """Map an input-route index to (monitor key, channel), or None.
+
+        None means "not a virtual channel" — meter it from the capture stream.
+        """
+        if not getattr(self, '_monitor_meter', None):
+            return None
+        base = self._virtual_base_index()
+        if base is None or channel < base:
+            return None
+        offset = channel - base
+        if offset >= 8:          # VIRTUAL 1..8 only
+            return None
+        key = offset // 2
+        if key not in self._monitor_meter._sinks:
+            return None
+        return (key, offset % 2)
+
     def _read_meter(self, entry: dict):
         """Read a single meter value from the AlsaMeter.
 
         Maps device-map input/output indices to ALSA capture channels.
         """
         if entry['kind'] == 'inputs':
-            level, peak, clip = self._metering.get_input_meter(
-                entry['channel'])
+            # Virtual inputs are fed by the host on the playback side and never
+            # return on the ALSA capture stream, so they are metered from the
+            # monitor of the loopback sink that feeds them instead. Physical
+            # inputs stay on the capture stream, which is true device metering.
+            vslot = self._virtual_meter_slot(entry['channel'])
+            if vslot is not None:
+                level, peak, clip = self._monitor_meter.get_meter(*vslot)
+            else:
+                level, peak, clip = self._metering.get_input_meter(
+                    entry['channel'])
         else:
-            level, peak, clip = self._metering.get_output_meter(
-                entry['channel'])
+            # Output metering currently covers the control-room monitor only,
+            # whose L/R are meters/0 and meters/1 of ONE output — so the meter
+            # index selects the side, not entry['channel'] (which is the output
+            # index: 18 on an x4, 22 on an x8p). Other outputs have no source.
+            mon_idx = (self.hw_router._output_index("MONITOR")
+                       if self.hw_router else None)
+            if mon_idx is not None and entry['channel'] == mon_idx:
+                level, peak, clip = self._metering.get_output_meter(
+                    entry['meter_idx'])
+            else:
+                level, peak, clip = (SILENCE_DB, SILENCE_DB, False)
 
         if entry['prop'] == 'level':
             return level
@@ -1004,6 +1072,42 @@ class MixerDaemon:
         log.info("Pushed device map defaults to hardware "
                  "(preamps + monitor + bus coefficients)")
 
+        self._sync_tree_to_pushed_defaults()
+
+    def _sync_tree_to_pushed_defaults(self):
+        """Record in the state tree what init just wrote to the hardware.
+
+        Init writes mutes and monitor Volume=0 straight to the hardware. If the
+        tree keeps its previous values (including values reloaded from the
+        persisted state file), the first client SET that happens to match the
+        tree is treated as "no change" and never reaches the hardware -- the
+        control silently does nothing, and the user has to cross the value
+        (mute then unmute) to get any effect. Writing these with
+        notify_hardware=False aligns both sides without re-issuing the writes.
+        """
+        if not self.state or not self.hw_router:
+            return
+
+        synced = 0
+
+        # Monitor was driven to its minimum (Volume = 0, "SAFE").
+        mon_idx = self.hw_router._output_index("MONITOR")
+        if mon_idx is not None:
+            base = f"/devices/0/outputs/{mon_idx}"
+            for path, value in ((f"{base}/CRMonitorLevelTapered/value", 0.0),
+                                (f"{base}/CRMonitorLevel/value", -96.0)):
+                if self.state.set(path, value, notify_hardware=False):
+                    synced += 1
+
+        # Every input bus was muted (coefficients written to 0.0).
+        for ch in sorted(self.hw_router._input_bus or {}):
+            path = f"/devices/0/inputs/{ch}/Mute/value"
+            if self.state.set(path, True, notify_hardware=False):
+                synced += 1
+
+        log.info("State tree aligned with pushed defaults (%d values) — "
+                 "first client change now reaches hardware", synced)
+
     @staticmethod
     def _coerce_params(params: dict | None) -> dict | None:
         """Convert query-string param values to appropriate types.
@@ -1546,6 +1650,24 @@ def find_device_map(device_type: int | None = None) -> Path | None:
     return None
 
 
+def _warn_if_monitor_silent(state, floor_db=-60.0):
+    """Log a warning if the restored control-room level is effectively silent."""
+    idx = 0
+    while True:
+        name = state.get(f"/devices/0/outputs/{idx}/Name/value")
+        if name is None:
+            return
+        if str(name).strip().upper() in ("MONITOR", "MON", "CR MONITOR"):
+            level = state.get(f"/devices/0/outputs/{idx}/CRMonitorLevel/value")
+            if isinstance(level, (int, float)) and level <= floor_db:
+                log.warning(
+                    "control-room monitor restored at %.1f dB -- outputs will be "
+                    "silent until it is raised (console MONITOR knob, or "
+                    "/devices/0/outputs/%d/CRMonitorLevel)", level, idx)
+            return
+        idx += 1
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="UA Mixer Engine daemon for Linux",
@@ -1647,6 +1769,13 @@ Examples:
     state_file.parent.mkdir(exist_ok=True)
     state.enable_persistence(state_file)
 
+    # A restored control-room level near the floor makes a working device look
+    # dead: outputs are silent, nothing in the log explains it, and the obvious
+    # suspects (driver, routing, DSP) all get investigated first. Say so rather
+    # than overriding it -- the value is the user's, and clamping it here would
+    # silently undo a deliberate setting.
+    _warn_if_monitor_silent(state)
+
     # Load Mixer Helper tree (separate data model for 4720 clients)
     helper_tree = None
     helper_tree_path = DEFAULT_HELPER_TREE
@@ -1669,18 +1798,72 @@ Examples:
     elif args.no_hardware:
         log.info("Software-only mode (--no-hardware)")
 
+    def _derive_capture_channels(tree) -> int | None:
+        """Count channels present in the ALSA capture stream.
+
+        Every named input except TALKBACK and the unnamed spare appears in
+        capture: x4 → 4 analog + 8 ADAT + 2 S/PDIF + 8 virtual = 22,
+        x8p → 8 + 8 + 2 + 8 = 26.
+        """
+        if not tree:
+            return None
+        from hardware import parse_channel_name
+        count = 0
+        idx = 0
+        while True:
+            name = tree.get(f"/devices/0/inputs/{idx}/Name/value")
+            if name is None:
+                break
+            role = parse_channel_name(name)
+            if role and role[0] != "TALKBACK":
+                count += 1
+            idx += 1
+        return count or None
+
     # Initialize software metering (ALSA PCM capture)
     if not args.no_hardware:
-        metering = AlsaMeter(device=args.alsa_device, capture_channels=22)
+        # Capture channel count differs per device (x4: 22, x8p: 26). Derive it
+        # from the tree's channel names — every input except TALKBACK and the
+        # unnamed spare appears in the capture stream — rather than hardcoding
+        # one device's geometry.
+        # Ask the driver what it actually programmed, and only fall back to
+        # counting tree entries if the ioctl is unavailable. The tree-derived
+        # count silently drifts: it skips names parse_channel_name() does not
+        # recognise, which gave 26 on an x8p whose capture stream is 32, and
+        # every channel past the first period then meters the wrong signal.
+        capture_ch = None
+        if backend is not None:
+            info = backend.get_transport_info()
+            if info and info.get("rec_channels"):
+                capture_ch = info["rec_channels"]
+                log.info("Capture channels from driver: %d", capture_ch)
+        if not capture_ch:
+            capture_ch = _derive_capture_channels(state) or 22
+            log.info("Capture channels derived from device map: %d", capture_ch)
+        metering = AlsaMeter(device=args.alsa_device,
+                             capture_channels=capture_ch)
         metering.start()
+
+        # Virtual inputs never appear on the capture stream, so they are
+        # metered from the monitors of the loopback sinks that feed them.
+        monitor_meter = MonitorMeter()
+        for key, node in sorted(find_pipewire_virtual_sinks().items()):
+            monitor_meter.add_sink(key, node)
+        if monitor_meter.available:
+            monitor_meter.start()
+        else:
+            log.info("No apollo_virtual_* sinks found — virtual input meters "
+                     "will show silence (see configs/pipewire/setup-apollo-io.sh)")
     else:
         metering = NullMeter()
+        monitor_meter = None
 
     # Create and run daemon
     helper_port = args.helper_port if not args.no_helper else 0
     daemon = MixerDaemon(state, hw_router, args.host, args.port,
                          helper_port=helper_port, trace=args.trace,
-                         helper_tree=helper_tree, metering=metering)
+                         helper_tree=helper_tree, metering=metering,
+                         monitor_meter=monitor_meter)
 
     # Create WebSocket server (shares state tree + hw router)
     ws_server = None

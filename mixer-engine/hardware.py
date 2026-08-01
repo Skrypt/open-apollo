@@ -156,6 +156,8 @@ UA_IOCTL_GET_DSP_INFO = _IOWR(UA_IOCTL_MAGIC, 0x02, _DSP_INFO_SIZE)
 # daemon can select the matching device map (x4 vs x8p vs ...).
 _DEVICE_INFO_SIZE = 64
 UA_IOCTL_GET_DEVICE_INFO = _IOR(UA_IOCTL_MAGIC, 0x01, _DEVICE_INFO_SIZE)
+_TRANSPORT_INFO_SIZE = 64  # 10 u32 + reserved[6]
+UA_IOCTL_GET_TRANSPORT_INFO = _IOR(UA_IOCTL_MAGIC, 0x03, _TRANSPORT_INFO_SIZE)
 
 _FW_LOAD_SIZE = 16
 UA_IOCTL_LOAD_FIRMWARE = _IOW(UA_IOCTL_MAGIC, 0x50, _FW_LOAD_SIZE)
@@ -412,6 +414,14 @@ PREAMP_CHANNEL_TYPE = 1
 # HP and monitor levels appear to be ganged at the IOKit level.
 HP_BUS_ID = 0x0019
 HP_CHANNEL_IDX = 1  # confirmed: same as monitor on Apollo x4
+
+# Minimum seconds between hardware writes for the same output level. A knob
+# drag emits far more values than this allows; intermediates are dropped and
+# the newest is flushed afterwards. set_mixer_param() already enforces 15ms
+# between any two DSP setting writes, which is not enough on its own: a fast
+# sweep still produces tens of distinct 0.5dB steps per second and silences the
+# output for the duration. Raise this if dragging still drops out.
+LEVEL_MIN_WRITE_INTERVAL = 0.12
 
 # ── Driver Parameter IDs ─────────────────────────────────────────
 DRIVER_PARAM_SAMPLE_RATE = 0
@@ -1548,6 +1558,41 @@ class HardwareBackend:
             "ext_caps": ext_caps,
         }
 
+    def get_transport_info(self) -> dict | None:
+        """Query live transport geometry via UA_IOCTL_GET_TRANSPORT_INFO.
+
+        Returns play/rec channel counts, strides, buffer frame size, sample
+        rate and connect/running flags, or None if the node is not open or the
+        driver predates the ioctl.
+
+        This is the authoritative channel count: it is what the driver
+        programmed into AX_PLAY_CH/AX_REC_CH and therefore what the ALSA
+        stream presents. Deriving it from the device map instead drifts
+        whenever the two disagree.
+        """
+        if self.fd < 0:
+            return None
+        buf = bytes(_TRANSPORT_INFO_SIZE)
+        try:
+            result = fcntl.ioctl(self.fd, UA_IOCTL_GET_TRANSPORT_INFO, buf)
+        except OSError as e:
+            log.debug("get_transport_info: %s", e)
+            return None
+        (play_ch, play_stride, rec_ch, rec_stride, buf_frames,
+         rate, play_lat, rec_lat, connected, running) = struct.unpack_from('<10I', result)
+        return {
+            "play_channels": play_ch,
+            "play_stride": play_stride,
+            "rec_channels": rec_ch,
+            "rec_stride": rec_stride,
+            "buf_frame_size": buf_frames,
+            "sample_rate": rate,
+            "play_latency": play_lat,
+            "rec_latency": rec_lat,
+            "connected": bool(connected),
+            "transport_running": bool(running),
+        }
+
     def get_dsp_info(self, dsp_index: int) -> dict | None:
         """Query DSP info for a single SHARC DSP.
 
@@ -1743,6 +1788,16 @@ class HardwareRouter:
         # Rate-limit gain writes to prevent DSP overload.
         self._gain_last: dict[int, tuple[int, float]] = {}  # ch → (db, time)
         self._gain_pending: dict[int, int] = {}  # ch → deferred db value
+        # Output level writes are deduped and rate-limited per output role.
+        # Dragging a level control emits far more sets than the hardware has
+        # steps, and flooding the DSP settings window makes the output drop out
+        # for as long as the writes continue -- a single write is inaudible, so
+        # this is purely a rate effect. Intermediate values are dropped and the
+        # latest is flushed by flush_pending_levels() once the window passes,
+        # so the final knob position always reaches the hardware.
+        self._level_last: dict[str, int] = {}          # role → last hw value
+        self._level_time: dict[str, float] = {}        # role → last write time
+        self._level_pending: dict[str, tuple[int, int]] = {}  # role → (hw, ch_idx)
         # Channel/output roles, resolved from tree Names on first use. Lazy
         # because the router may be constructed before the map is loaded.
         self._input_bus: dict[int, int] | None = None
@@ -2195,14 +2250,51 @@ class HardwareRouter:
             return
 
         if control == "Pan":
-            # Send pan — only meaningful for AUX sends (sub=3/4)
-            log.info("HW BUS: input[%d].send[%d].Pan = %r (bus=0x%04x)",
-                     ch, send_idx, value, bus)
+            # Not implemented, and not guessable from what has been captured.
+            # Each send is a SINGLE coefficient on the input bus (AUX 1 → sub=3,
+            # AUX 2 → sub=4, CUE 1/2 → sub=1/2), so unlike the main mix — where
+            # sub=0 carries fader AND pan together via encode_mix_coeff() —
+            # there is no second coefficient to hold a pan position. Writing a
+            # guess here would move an unrelated bus.
+            #
+            # To implement: DTrace UA Console while dragging a send pan and see
+            # which bus/sub-param (or pair) it writes. Until then this stays
+            # software-only, and clients should not offer a send pan control.
+            log.debug("SET %s = %r (send pan — no captured hardware mapping)",
+                      path, value)
             return
 
         if control == "Bypass":
-            log.info("HW BUS: input[%d].send[%d].Bypass = %r "
-                     "(DSP setting index unknown)", ch, send_idx, value)
+            # No dedicated hardware bypass parameter is known for sends, but a
+            # send with a zero coefficient is silent, which is what bypass
+            # means here. The state tree keeps Gain/GainTapered untouched while
+            # bypassed, so un-bypassing restores the level the user set.
+            bypassed = value not in (False, 0, "0", "false", "False", None)
+            if bypassed:
+                linear = 0.0
+                db = None
+            else:
+                db = None
+                if self.state_tree:
+                    tapered = self.state_tree.get(
+                        f"/devices/0/inputs/{ch}/sends/{send_idx}/GainTapered/value")
+                    if tapered is not None:
+                        db = fader_tapered_to_db(float(tapered))
+                    else:
+                        stored = self.state_tree.get(
+                            f"/devices/0/inputs/{ch}/sends/{send_idx}/Gain/value")
+                        if stored is not None:
+                            db = float(stored)
+                if db is None:
+                    db = -144.0  # nothing stored — stay silent rather than jump
+                linear = encode_input_fader(db)
+
+            log.info("HW BUS: input[%d].send[%d].Bypass = %r → linear=%.6f%s "
+                     "(bus=0x%04x sub=%d)",
+                     ch, send_idx, value, linear,
+                     "" if db is None else f" ({db:.1f} dB restored)",
+                     bus, sub)
+            self.backend.set_mixer_bus_param(bus, sub, linear)
             return
 
         log.debug("SET %s = %r (send control, unhandled)", path, value)
@@ -2299,11 +2391,9 @@ class HardwareRouter:
                 else:
                     db = float(value)
                     hw_value = encode_monitor_level(db)
-                log.info("HW MONITOR: Level raw=%r → %.1f dB → %d (0x%02x)",
-                         value, db, hw_value, hw_value)
-                self.backend.set_mixer_param(
-                    MONITOR_CHANNEL_TYPE, 1,
-                    MONITOR_PARAM["CRMonitorLevel"], hw_value)
+                if self._write_level("MONITOR", hw_value, 1):
+                    log.info("HW MONITOR: Level raw=%r → %.1f dB → %d (0x%02x)",
+                             value, db, hw_value, hw_value)
                 return
 
             if control == "Mute":
@@ -2407,12 +2497,10 @@ class HardwareRouter:
                 else:
                     db = float(value)
                     hw_value = encode_monitor_level(db)
-                log.info("HW HP: Level = %.1f dB → %d (0x%02x) "
-                         "(ganged with monitor, ch_idx=%d)",
-                         db, hw_value, hw_value, HP_CHANNEL_IDX)
-                self.backend.set_mixer_param(
-                    MONITOR_CHANNEL_TYPE, HP_CHANNEL_IDX,
-                    MONITOR_PARAM["CRMonitorLevel"], hw_value)
+                if self._write_level("HP 1", hw_value, HP_CHANNEL_IDX):
+                    log.info("HW HP: Level = %.1f dB → %d (0x%02x) "
+                             "(ganged with monitor, ch_idx=%d)",
+                             db, hw_value, hw_value, HP_CHANNEL_IDX)
                 return
 
             if control == "Mute":
@@ -2639,6 +2727,48 @@ class HardwareRouter:
             return
 
         log.debug("HW DRV: %s = %r (unhandled global)", control, value)
+
+    def _write_level(self, role: str, hw_value: int, channel_idx: int) -> bool:
+        """Write an output level, deduped and rate-limited.
+
+        Returns True if the value was written now, False if it was deduped or
+        deferred to flush_pending_levels().
+        """
+        if self._level_last.get(role) == hw_value:
+            self._level_pending.pop(role, None)
+            return False  # already at this hardware step
+
+        now = time.monotonic()
+        last_time = self._level_time.get(role, 0.0)
+        if now - last_time < LEVEL_MIN_WRITE_INTERVAL:
+            # Too soon: keep only the newest value, flushed by the meter pump.
+            self._level_pending[role] = (hw_value, channel_idx)
+            return False
+
+        self._level_pending.pop(role, None)
+        self._level_last[role] = hw_value
+        self._level_time[role] = now
+        self.backend.set_mixer_param(
+            MONITOR_CHANNEL_TYPE, channel_idx,
+            MONITOR_PARAM["CRMonitorLevel"], hw_value)
+        return True
+
+    def flush_pending_levels(self):
+        """Send the newest deferred output level once its window has passed."""
+        now = time.monotonic()
+        for role in list(self._level_pending):
+            if now - self._level_time.get(role, 0.0) < LEVEL_MIN_WRITE_INTERVAL:
+                continue
+            hw_value, channel_idx = self._level_pending.pop(role)
+            if self._level_last.get(role) == hw_value:
+                continue
+            self._level_last[role] = hw_value
+            self._level_time[role] = now
+            log.debug("HW LEVEL (deferred): %s = %d (0x%02x)",
+                      role, hw_value, hw_value)
+            self.backend.set_mixer_param(
+                MONITOR_CHANNEL_TYPE, channel_idx,
+                MONITOR_PARAM["CRMonitorLevel"], hw_value)
 
     def flush_pending_gains(self):
         """Send any deferred gain values whose rate-limit window has passed."""
