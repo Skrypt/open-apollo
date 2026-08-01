@@ -57,6 +57,35 @@ static dev_t ua_devno;
 static struct class *ua_class;
 static DEFINE_IDA(ua_ida);
 
+/*
+ * Load the DSP audio programs even when ua-apollo-mixer.bin is absent.
+ *
+ * ua_dsp_load_programs() normally runs only if ua_dsp_load_mixer_blocks()
+ * succeeded, on the assumption that the programs sit on top of a separate
+ * mixer firmware image. That image was captured from an x4, where SEL127
+ * carried 145 distinct SRAM addresses. On an x8p every SEL127 payload
+ * observed is instead one of the six known DSP programs -- sizes 184, 452,
+ * 716, 728, 1940 and 3044 match them exactly, and the per-program call
+ * counts match the SEL129 image lists 1:1 -- which suggests the programs
+ * ARE the firmware on this model and the gate is the only thing stopping
+ * the mixer coming up.
+ *
+ * Verified on an x8p 2026-08-01: with this set the DSP comes fully alive
+ * without any mixer firmware -- ACEFACE connects, SEQ_RD tracks SEQ_WR
+ * across 92 command batches, and readback returns live data. The mixer
+ * still has no audible effect, which is a separate gap (see
+ * force_plugin_chain in ua_dsp.c).
+ *
+ * Unproven: that capture was taken during a sample-rate change, not a cold
+ * Apollo boot, so a larger one-time load at boot cannot be ruled out.
+ * Off by default because pushing programs to a DSP with no base firmware
+ * may wedge the ring or the FPGA; recovery is a device power cycle.
+ */
+static bool force_dsp_programs;
+module_param(force_dsp_programs, bool, 0444);
+MODULE_PARM_DESC(force_dsp_programs,
+	"Load DSP programs even if ua-apollo-mixer.bin is missing (experimental)");
+
 /* ----------------------------------------------------------------
  * PCI device table
  * ---------------------------------------------------------------- */
@@ -2443,7 +2472,12 @@ static int ua_dsp_init_and_load(struct ua_device *ua)
 		 * (likely different firmware segments or different cmds).
 		 */
 
-		if (fw_ret == 0) {
+		if (fw_ret == 0 ||
+		    (fw_ret == -ENOENT && force_dsp_programs)) {
+			if (fw_ret == -ENOENT)
+				dev_warn(&pdev->dev,
+					 "force_dsp_programs: no mixer firmware, "
+					 "loading DSP programs anyway\n");
 			/*
 			 * Load captured plugin-chain DMA payloads so
 			 * ua_dsp_activate_plugin_chain() can substitute

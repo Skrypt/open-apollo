@@ -34,6 +34,27 @@
 
 #include "ua_apollo.h"
 
+/*
+ * Experimental: send the plugin chain even when ua-apollo-plugin-chain.bin is
+ * absent.  Only 99 of the 1317 captured commands are DMA_REF entries needing
+ * payloads; the remaining 1218 -- including ROUTING and MODULE_ACTIVATE --
+ * carry their operands inline and are what wires the DSP mixer into the audio
+ * path.  Without the chain, SEL131 mixer params are accepted and acked by the
+ * DSP (SEQ_RD tracks SEQ_WR) but have no audible effect.
+ *
+ * DO NOT ENABLE on an x8p as things stand.  Tried 2026-08-01: 1218 commands
+ * went out and ACEFACE still connected, but the unit faulted seconds later
+ * (HOST LED two red / one white) and needed a power cycle.  Sending the chain
+ * with its 99 DMA_REF entries dropped leaves the DSP half configured, exactly
+ * as the guard below warns.  The knob exists to retry once the payloads are
+ * recovered -- they come from win-dsp0-ring-complete-20260319.json, which
+ * tools/build-plugin-chain-firmware.py wants and which is not in this tree.
+ */
+static bool force_plugin_chain;
+module_param(force_plugin_chain, bool, 0444);
+MODULE_PARM_DESC(force_plugin_chain,
+	"Send the plugin chain without payloads, skipping DMA_REF (experimental)");
+
 /* Internal ring entry layout */
 struct ua_ring_entry {
 	__le32 word0;   /* cmd_code OR (size_dwords | 0x80000000) */
@@ -2501,13 +2522,18 @@ int ua_dsp_activate_plugin_chain(struct ua_device *ua)
 	 * subsequent reconnect retries once the firmware blob is in
 	 * /lib/firmware/.
 	 */
-	if (!ua->plugin_bufs) {
+	if (!ua->plugin_bufs && !force_plugin_chain) {
 		dev_warn(&ua->pdev->dev,
 			 "plugin chain: payloads not loaded, activation skipped "
 			 "(install %s to enable preamp relays)\n",
 			 UA_PLUGIN_CHAIN_FW_NAME);
 		return -ENODATA;
 	}
+
+	if (!ua->plugin_bufs)
+		dev_warn(&ua->pdev->dev,
+			 "force_plugin_chain: no payloads, sending chain with "
+			 "DMA_REF entries skipped\n");
 
 	dev_info(&ua->pdev->dev,
 		 "plugin chain: sending %d commands to DSP 0 "
@@ -3226,9 +3252,20 @@ int ua_dsp_load_programs(struct ua_device *ua)
 	unsigned int i;
 	int ret;
 
-	if (ua->device_type != UA_DEV_APOLLO_X4) {
+	/*
+	 * x4 and x8p. The programs are not model-specific: four of the five
+	 * arrays below extract byte-identical from a Windows UAD2SDK.dll,
+	 * having originally been captured from an x4 kext, and an x8p's own
+	 * SEL127 traffic carries exactly this set -- payload sizes 184, 452,
+	 * 716, 728, 1940 and 3044, with per-program call counts matching the
+	 * SEL129 image lists 1:1. The table name ua_x4_dsp0_programs predates
+	 * knowing that.
+	 */
+	if (ua->device_type != UA_DEV_APOLLO_X4 &&
+	    ua->device_type != UA_DEV_APOLLO_X8P) {
 		dev_info(&ua->pdev->dev,
-			 "DSP programs: only x4 supported, skipping\n");
+			 "DSP programs: unsupported device type 0x%02x, skipping\n",
+			 ua->device_type);
 		return 0;
 	}
 
