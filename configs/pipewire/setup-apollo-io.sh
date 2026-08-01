@@ -178,6 +178,45 @@ else
     log "Virtual base: unknown output geometry - skipping virtual sinks"
 fi
 
+# Software mix bridges: sum each VIRTUAL pair into the monitor bus.
+#
+# The virtual sinks above land on the hardware's VIRTUAL playback channels,
+# which feed the DSP mixer -- and on the x8p that mixer is not in the audio
+# path, so audio sent to a VIRT strip is inaudible and its fader and mute do
+# nothing.  Until the DSP plugin chain is understood, each pair is also tapped
+# and summed into apollo_monitor in software, and the mixer daemon applies the
+# strip's fader/mute to the "virt<NM>_to_mon" node (see mixer-engine/
+# software_mix.py).  Remove these once the DSP mixer does the summing.
+#
+# capture.props MUST carry stream.capture.sink = true.  Without it the capture
+# side does not attach to the named sink's monitor at all -- it falls through
+# to the default source, which on this machine is the Apollo hardware capture,
+# and that routes the mic inputs straight into the monitor bus.
+VIRTUAL_BRIDGES=""
+if [ -n "$VIRT_BASE" ]; then
+    for pair in 0 1 2 3; do
+        a=$((pair * 2 + 1))
+        b=$((pair * 2 + 2))
+        VIRTUAL_BRIDGES="$VIRTUAL_BRIDGES
+    { name = libpipewire-module-loopback
+        args = {
+            node.description = \"Apollo Virtual $a+$b to Monitor\"
+            capture.props = {
+                node.name           = \"virt$a${b}_tap\"
+                stream.capture.sink = true
+                target.object       = \"apollo_virtual_$a$b\"
+                node.passive        = false
+            }
+            playback.props = {
+                node.name           = \"virt$a${b}_to_mon\"
+                target.object       = \"apollo_monitor\"
+            }
+        }
+    }
+"
+    done
+fi
+
 # ── Step 4: Generate loopback config ──
 #
 # Apollo x4 channel map at 48kHz:
@@ -408,6 +447,7 @@ context.modules = [
 $SPDIF_SINK
 
 $VIRTUAL_SINKS
+$VIRTUAL_BRIDGES
 ]
 CONF
 

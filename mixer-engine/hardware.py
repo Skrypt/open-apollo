@@ -52,6 +52,8 @@ import struct
 import time
 from typing import Any
 
+from software_mix import SoftwareMixBridge, bus_to_virtual_pair
+
 log = logging.getLogger(__name__)
 
 # ── Ioctl constants ─────────────────────────────────────────────────
@@ -1783,6 +1785,12 @@ class HardwareRouter:
     def __init__(self, backend: HardwareBackend, state_tree=None):
         self.backend = backend
         self.state_tree = state_tree
+        # Virtual strips are summed into the monitor bus by PipeWire, because
+        # the DSP mixer acks their fader/mute but is not in the audio path.
+        # The DSP writes below still happen -- they are harmless and keep the
+        # hardware path correct for when it works -- but this is what is
+        # actually audible today.  See software_mix.py.
+        self.software_mix = SoftwareMixBridge()
         # Rate-limit gain writes to prevent DSP overload.
         self._gain_last: dict[int, tuple[int, float]] = {}  # ch → (db, time)
         self._gain_pending: dict[int, int] = {}  # ch → deferred db value
@@ -2176,10 +2184,14 @@ class HardwareRouter:
                      "mix=%.6f pan=%.2f (bus=0x%04x)",
                      ch, db, linear, mix, pan, bus)
             self.backend.set_bus_fader(bus, linear, mix)
+            pair = bus_to_virtual_pair(bus)
+            if pair is not None:
+                self.software_mix.set_fader_db(pair, db)
             return
 
         if control == "Mute":
-            if value and value != "0" and value != "false":
+            muted = bool(value and value != "0" and value != "false")
+            if muted:
                 log.info("HW BUS: input[%d].Mute ON (fader→0.0, bus=0x%04x)",
                          ch, bus)
                 self.backend.set_bus_fader(bus, 0.0, 0.0)
@@ -2187,6 +2199,9 @@ class HardwareRouter:
                 # Mute OFF → recalc in case solo is active
                 log.info("HW BUS: input[%d].Mute OFF (bus=0x%04x)", ch, bus)
                 self._handle_solo_recalc()
+            pair = bus_to_virtual_pair(bus)
+            if pair is not None:
+                self.software_mix.set_mute(pair, muted)
             return
 
         if control in ("Pan", "Pan2"):
