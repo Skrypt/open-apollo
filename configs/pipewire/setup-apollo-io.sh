@@ -92,6 +92,90 @@ print(f'OUTPUT_NODE=\"{out}\"')
 log "Input node:  $INPUT_NODE"
 log "Output node: $OUTPUT_NODE"
 
+# Playback DMA index of VIRTUAL 1, which differs per model because the
+# channels ahead of it do: x4 has 4 line outs and no ADAT, x8p has 8 of each.
+#
+#   x4   MON 0-1  LINE 2-5  S/PDIF 6-7   VIRTUAL 8-15   CUE 16-23
+#   x8p  MON 0-1  LINE 2-9  ADAT 10-17   VIRTUAL 18-25  CUE 26-33
+#
+# Derived from the output node's channel count rather than hardcoded, so a
+# model with another layout falls through to "no virtual sinks" instead of
+# quietly writing audio to the wrong channels.
+VIRT_BASE="$(pw-dump 2>/dev/null | python3 -c "
+import json, sys
+want = '$OUTPUT_NODE'
+for obj in json.load(sys.stdin):
+    props = obj.get('info', {}).get('props', {})
+    if props.get('node.name') != want: continue
+    ch = props.get('audio.channels')
+    print({24: 8, 34: 18}.get(ch, ''))
+    break
+" 2>/dev/null)"
+
+# S/PDIF sits immediately before VIRTUAL on the x4 (AUX6/7). The x8p playback
+# map has no S/PDIF entry at all -- MON, LINE 1-8, ADAT 1-8, VIRTUAL, CUE --
+# so AUX6/7 there is LINE 5/6, and pointing a "S/PDIF" sink at it would send
+# audio out the wrong jacks. Only emit the sink where the model has one.
+#
+# Both blocks below are expanded into the heredoc as $SPDIF_SINK/$VIRTUAL_SINKS,
+# and the heredoc does not expand a second time, so $OUTPUT_NODE must already be
+# substituted here.
+SPDIF_SINK=""
+if [ "$VIRT_BASE" = "8" ]; then
+    log "S/PDIF out: AUX6/AUX7"
+    SPDIF_SINK="    { name = libpipewire-module-loopback
+        args = {
+            node.description = \"Apollo S/PDIF Out\"
+            capture.props = {
+                node.name           = \"apollo_spdif_out\"
+                media.class         = \"Audio/Sink\"
+                audio.position      = [ FL FR ]
+            }
+            playback.props = {
+                node.target         = \"$OUTPUT_NODE\"
+                audio.position      = [ AUX6 AUX7 ]
+                stream.dont-remix   = true
+            }
+        }
+    }"
+elif [ -n "$VIRT_BASE" ]; then
+    log "S/PDIF out: absent from this model's playback map - sink omitted"
+fi
+
+VIRTUAL_SINKS=""
+if [ -n "$VIRT_BASE" ]; then
+    log "Virtual base: AUX$VIRT_BASE (VIRTUAL 1)"
+    # VIRTUAL 1-8 as four stereo sinks. Host audio sent here shows on the
+    # console's VIRT strips the way the OS output does on macOS, and these are
+    # what the mixer daemon meters those strips from, since virtual channels
+    # never come back on the capture stream.
+    for pair in 0 1 2 3; do
+        l=$((VIRT_BASE + pair * 2))
+        r=$((l + 1))
+        a=$((pair * 2 + 1))
+        b=$((pair * 2 + 2))
+        VIRTUAL_SINKS="$VIRTUAL_SINKS
+    { name = libpipewire-module-loopback
+        args = {
+            node.description = \"Apollo Virtual $a+$b\"
+            capture.props = {
+                node.name           = \"apollo_virtual_$a$b\"
+                media.class         = \"Audio/Sink\"
+                audio.position      = [ FL FR ]
+            }
+            playback.props = {
+                node.target         = \"$OUTPUT_NODE\"
+                audio.position      = [ AUX$l AUX$r ]
+                stream.dont-remix   = true
+            }
+        }
+    }
+"
+    done
+else
+    log "Virtual base: unknown output geometry - skipping virtual sinks"
+fi
+
 # ── Step 4: Generate loopback config ──
 #
 # Apollo x4 channel map at 48kHz:
@@ -319,21 +403,9 @@ context.modules = [
     }
 
     # S/PDIF Out (stereo playback) — UNTESTED: needs S/PDIF receiver connected
-    { name = libpipewire-module-loopback
-        args = {
-            node.description = "Apollo S/PDIF Out"
-            capture.props = {
-                node.name           = "apollo_spdif_out"
-                media.class         = "Audio/Sink"
-                audio.position      = [ FL FR ]
-            }
-            playback.props = {
-                node.target         = "$OUTPUT_NODE"
-                audio.position      = [ AUX6 AUX7 ]
-                stream.dont-remix   = true
-            }
-        }
-    }
+$SPDIF_SINK
+
+$VIRTUAL_SINKS
 ]
 CONF
 
