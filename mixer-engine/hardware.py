@@ -2908,13 +2908,23 @@ class HardwareRouter:
         # full 1dB sweep):
         #   b0[5:0]  = ch0 GainC (6 bits)
         #   b0[7:6]  = ch1 GainC low 2 bits
-        #   b1[4:0]  = ch1 GainC high 5 bits
-        #   b1[7:5]  = constant (0b111)
+        #   b1[3:0]  = ch1 GainC high 4 bits
+        #   b1[7:4]  = constant (0b1111)
         #   b2[5:0]  = ch2 GainC (6 bits)
         #   b2[7:6]  = ch3 GainC low 2 bits
         #   b3[3:0]  = ch3 GainC high 4 bits
         #   b3[7:4]  = preamp selection indicator
         # dB = GainC + 9, range 10-65dB, 1dB resolution all channels
+        #
+        # ch1 is 4+2 bits, exactly like its structural twin ch3 -- not 5+2.
+        # It was masked 0x1F here, which pulled bit 4 of the constant nibble
+        # b1[7:4] in as bit 6 of the gain, adding a fixed +64 to ch1's raw
+        # value: every readback decoded ch1 as 65 dB (clamped from 74) while
+        # the preamp was actually at 10 dB.  Visible after every device boot as
+        # "input 2 sets itself to 65 dB".  A full 1 dB gain sweep cannot catch
+        # this -- max GainC is 56, whose high bits are 14, so a legitimate gain
+        # never sets bit 4 and the 5-bit mask looks correct across the whole
+        # sweep that originally verified this layout.
         d3 = data[3]
         b0 = d3 & 0xFF
         b1 = (d3 >> 8) & 0xFF
@@ -2922,7 +2932,7 @@ class HardwareRouter:
         b3 = (d3 >> 24) & 0xFF
         gains_c = [
             b0 & 0x3F,                          # ch0
-            ((b1 & 0x1F) << 2) | (b0 >> 6),     # ch1
+            ((b1 & 0x0F) << 2) | (b0 >> 6),     # ch1
             b2 & 0x3F,                           # ch2
             ((b3 & 0x0F) << 2) | (b2 >> 6),     # ch3
         ]
