@@ -38,8 +38,10 @@ log "PipeWire is up"
 
 # ── Step 2: Find Apollo ALSA device and set pro-audio profile ──
 
-# Find the device ID by matching "Apollo" in wpctl device list
-DEVICE_ID=$(wpctl status 2>/dev/null | grep 'Apollo x4' | grep '\[alsa\]' | grep -oP '[0-9]+' | head -1 || true)
+# Find the device ID by matching "Apollo" in wpctl device list.
+# Not 'Apollo x4' -- that misses every other model and silently fell through
+# to the pw-dump fallback below.
+DEVICE_ID=$(wpctl status 2>/dev/null | grep 'Apollo' | grep '\[alsa\]' | grep -oP '[0-9]+' | head -1 || true)
 
 # Fallback: search pw-dump for driver name
 if [ -z "$DEVICE_ID" ]; then
@@ -422,12 +424,18 @@ if systemctl --user is-active pipewire.service &>/dev/null; then
     sleep 2
     wait_for_pipewire
 
-    # Re-set pro-audio profile after restart (lost during restart)
+    # Re-set pro-audio profile after restart (lost during restart).
+    # Matched on "Apollo" alone: this grepped 'Apollo x4', so on any other
+    # model -- x8p included -- NEW_DEVID came back empty, the profile was
+    # never restored, and every loopback above silently lost its target,
+    # taking the machine's audio with it.
     sleep 1
-    NEW_DEVID=$(wpctl status 2>/dev/null | grep 'Apollo x4' | grep '\[alsa\]' | grep -oP '[0-9]+' | head -1 || true)
+    NEW_DEVID=$(wpctl status 2>/dev/null | grep 'Apollo' | grep '\[alsa\]' | grep -oP '[0-9]+' | head -1 || true)
     if [ -n "$NEW_DEVID" ]; then
         wpctl set-profile "$NEW_DEVID" 1 2>/dev/null || true
         log "Re-set pro-audio profile (device $NEW_DEVID)"
+    else
+        log "WARNING: no Apollo [alsa] device in wpctl - pro-audio profile NOT restored"
     fi
 fi
 
