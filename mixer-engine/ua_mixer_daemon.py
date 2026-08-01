@@ -860,12 +860,28 @@ class MixerDaemon:
         the ORIGINAL device map default values (not current state tree,
         which may have been overwritten by client SETs) to hardware.
 
-        Includes bus coefficients for all 24 input channels — required
+        Includes bus coefficients for every input channel — required
         for type 0x01 (post-DSP) capture channels (Mic 3-4, Virtual,
         S/PDIF, etc.) which route through the DSP mixer.
+
+        Values are written to the state tree as well as the hardware.
+        Pushing to hardware alone leaves the two disagreeing, and since
+        client SETs are deduplicated against the tree, the first click on
+        a control the tree already holds is discarded as "no change" and
+        never reaches the device — the "knob does nothing the first time"
+        symptom, made worse by the tree being restored from disk.
         """
         if not self.hw_router:
             return
+
+        # Resolve by role. Output 18 is MONITOR on an x4 but CUE 1 on an
+        # x8p, where MONITOR is 22, so a hardcoded index sends the monitor
+        # default to a cue bus. Same class of bug as _INPUT_IDX_TO_BUS and
+        # _handle_output, fixed there but missed here.
+        mon = self.hw_router._output_index("MONITOR")
+        if mon is None:
+            mon = 18
+            log.warning("MONITOR output not found by name; assuming index %d", mon)
 
         # Safe defaults — monitor volume at MINIMUM to protect speakers.
         # User must raise volume intentionally after boot.
@@ -874,19 +890,40 @@ class MixerDaemon:
             "/devices/0/inputs/1/preamps/0/Gain/value": 10.0,
             "/devices/0/inputs/2/preamps/0/Gain/value": 10.0,
             "/devices/0/inputs/3/preamps/0/Gain/value": 10.0,
-            "/devices/0/outputs/18/MixInSource/value": "mon",
-            "/devices/0/outputs/18/CRMonitorLevel/value": -96.0,
+            f"/devices/0/outputs/{mon}/MixInSource/value": "mon",
+            f"/devices/0/outputs/{mon}/CRMonitorLevel/value": -96.0,
         }
 
-        # Push all 24 input fader defaults via state tree path.
-        # This uses the proven FaderLevel→bus coefficient pipeline.
-        # Mute all inputs by default — no input monitoring until user unmutes.
-        for i in range(24):
+        # Fader/mute defaults for every input the device actually has, not a
+        # fixed 24: the x8p has 27, so the last three kept whatever the tree
+        # or the previous session left them at.
+        n_inputs = 0
+        while self.state.get(f"/devices/0/inputs/{n_inputs}/Name/value") is not None:
+            n_inputs += 1
+        if n_inputs == 0:
+            n_inputs = 24
+        for i in range(n_inputs):
             defaults[f"/devices/0/inputs/{i}/FaderLevel/value"] = 0.0
             defaults[f"/devices/0/inputs/{i}/Mute/value"] = True
 
         for path, value in defaults.items():
             self.hw_router.on_set(path, value)
+            # Mirror into the tree so both sides start from the same values.
+            # notify_hardware=False because on_set() above already wrote it;
+            # persist=False because these are boot defaults, not user settings,
+            # and saving them would reload -96 dB as a "saved level" next run.
+            self.state.set(path, value, notify_hardware=False, persist=False)
+
+        log.info("Pushed defaults to hardware and state tree: "
+                 "%d inputs, monitor=outputs/%d", n_inputs, mon)
+        # Say this on every start. Init deliberately parks the monitor at the
+        # minimum to protect speakers, so the device is silent until the level
+        # is raised -- and a silent device with a UI that reads a saved level
+        # is the failure this whole function exists to stop being mysterious.
+        log.warning("monitor parked at -96 dB by init (speaker safety) -- "
+                    "raise the console MONITOR knob, or set "
+                    "/devices/0/outputs/%d/CRMonitorLevel, to hear anything",
+                    mon)
 
         # ── Route + Level init (macOS sends these FIRST) ─────────────
         # Route bitmask (param 0x13) tells the DSP mixer which output

@@ -332,7 +332,7 @@ class StateTree:
     # ── SET ───────────────────────────────────────────────────────────
 
     def set(self, path: str, value: Any, source_client: str | None = None,
-            notify_hardware: bool = True) -> bool:
+            notify_hardware: bool = True, persist: bool = True) -> bool:
         """Handle a SET command. Returns True if value was changed.
 
         Args:
@@ -348,6 +348,12 @@ class StateTree:
                            no-op, so the control silently does nothing.
                            Subscribers are still notified, so clients see the
                            real device state.
+            persist: False to keep the value out of the saved state file.
+                           Boot defaults must not be persisted: they would be
+                           written back on every start, so a safety value like
+                           CRMonitorLevel = -96 would reload as a "saved
+                           setting" on the next run and silence the outputs
+                           with nothing in the log to explain it.
         """
         # Special paths
         if path == "/Sleep":
@@ -374,8 +380,9 @@ class StateTree:
         if old_value != value:
             log.debug("SET %s: %r → %r", path, old_value, value)
             # Track modified value for persistence
-            self._dirty[path] = value
-            self._schedule_save()
+            if persist:
+                self._dirty[path] = value
+                self._schedule_save()
             # Notify hardware backend
             if self.on_set and notify_hardware:
                 self.on_set(path, value)
