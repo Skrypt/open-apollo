@@ -42,6 +42,7 @@ Ioctl interface (from driver/ua_ioctl.h):
     UA_IOCTL_CLI_COMMAND         _IOWR('U', 0x40, struct ua_cli_command)
 """
 
+import errno
 import fcntl
 import glob
 import logging
@@ -955,8 +956,22 @@ class HardwareBackend:
             return False
 
     def close(self):
+        """Release the device node.
+
+        Call this the moment the device disappears, not at shutdown. Holding
+        the fd open across a hot-unplug is what turns a driver refcounting bug
+        into a dead machine: when the process is later killed, __fput ->
+        cdev_put -> kobject_put runs against a cdev whose kobject the driver
+        already freed, which on 2026-08-01 produced a refcount underflow, list
+        corruption, an Oops, and finally every chrdev_open in the system
+        spinning on cdev_lock. The driver should survive this regardless (see
+        ua_chardev_release) -- closing early just removes the exposure.
+        """
         if self.fd >= 0:
-            os.close(self.fd)
+            try:
+                os.close(self.fd)
+            except OSError as e:
+                log.warning("close(%s) failed: %s", self.device_path, e)
             self.fd = -1
             self.connected = False
             self._cli_enabled = False
@@ -965,6 +980,17 @@ class HardwareBackend:
         """Auto-discover /dev/ua_apollo*."""
         matches = sorted(glob.glob("/dev/ua_apollo*"))
         return matches[0] if matches else None
+
+    @staticmethod
+    def device_present() -> bool:
+        """True while an Apollo character device exists.
+
+        The driver tears /dev/ua_apollo* down when the unit is powered off or
+        unplugged, so this is a definitive presence check and costs one stat().
+        The ioctl path cannot be used for this: it keeps succeeding against a
+        stale fd until it starts returning ENODEV.
+        """
+        return bool(glob.glob("/dev/ua_apollo*"))
 
     # ── Raw register access ──────────────────────────────────────────
 
@@ -1515,9 +1541,20 @@ class HardwareBackend:
             fcntl.ioctl(self.fd, UA_IOCTL_GET_HW_READBACK, buf)
             status = struct.unpack_from('<I', buf, 0)[0]
             data = list(struct.unpack_from('<40I', buf, 4))
+            self._enodev_logged = False
             return (status, data)
         except OSError as e:
-            log.error("get_hw_readback: %s", e)
+            # This polls at 50 Hz. Powering the Apollo off once produced eight
+            # hours of identical ENODEV lines, which buried everything else in
+            # the log -- say it once per disappearance instead.
+            if e.errno == errno.ENODEV:
+                if not getattr(self, '_enodev_logged', False):
+                    self._enodev_logged = True
+                    log.warning("get_hw_readback: device is gone (ENODEV) — "
+                                "Apollo powered off or unplugged; "
+                                "suppressing further readback errors")
+            else:
+                log.error("get_hw_readback: %s", e)
             return None
 
     def get_device_info(self) -> dict | None:

@@ -96,9 +96,14 @@
   <!-- ── Connection bar ──────────────────────────────────── -->
   <div class="conn-bar">
     <div class="conn-status">
-      <span class="status-dot" class:connected={connState === "connected"} class:connecting={connState === "connecting"}></span>
-      <span class="status-text">
-        {#if connState === "connected"}
+      <span class="status-dot"
+            class:connected={connState === "connected" && device.online}
+            class:offline={connState === "connected" && !device.online}
+            class:connecting={connState === "connecting"}></span>
+      <span class="status-text" class:offline={connState === "connected" && !device.online}>
+        {#if connState === "connected" && !device.online}
+          {device.name} — powered off
+        {:else if connState === "connected"}
           {device.name}
         {:else if connState === "connecting"}
           Connecting…
@@ -130,14 +135,14 @@
   </div>
 
   <!-- ── Top: Preamp Section (analog channels only) ──────── -->
-  <div class="preamp-row">
+  <div class="preamp-row" class:hw-offline={connState === "connected" && !device.online}>
     <PreampSection />
     <!-- Empty spacer for non-preamp channels -->
     <div class="preamp-spacer"></div>
   </div>
 
   <!-- ── Bottom: Channel Strips (scrollable) + Monitor (fixed right) ── -->
-  <div class="mixer-bottom">
+  <div class="mixer-bottom" class:hw-offline={connState === "connected" && !device.online}>
     <!-- Scrollable channel area -->
     <div class="channels-scroll">
       {#if analogStrips.length}
@@ -233,6 +238,25 @@
   .status-dot.connected {
     background: var(--green);
     box-shadow: 0 0 4px var(--green-glow);
+  }
+  /* Websocket up but the Apollo itself is gone. Distinct from both
+     "connected" and "disconnected": the console is talking to the daemon
+     fine, there is just no hardware behind it. */
+  .status-dot.offline {
+    background: var(--amber);
+    box-shadow: none;
+  }
+  .status-text.offline {
+    color: var(--amber);
+  }
+  /* With the Apollo powered off, every control here writes to a device that
+     answers ENODEV and every meter is stale. Make that unmistakable rather
+     than leaving a fully live-looking console the user will try to operate. */
+  .hw-offline {
+    opacity: 0.4;
+    filter: grayscale(0.8);
+    pointer-events: none;
+    user-select: none;
   }
   @keyframes pulse {
     0%, 100% { opacity: 1; }

@@ -33,6 +33,11 @@ let deviceInfo = $state({
   type: "", name: "", inputs: 0, outputs: 0, preamps: 0,
   layout: FALLBACK_LAYOUT,
   monitorPrefix: FALLBACK_MONITOR,
+  // Whether the Apollo itself is attached, which is NOT the same thing as
+  // whether the websocket is up. With the unit powered off the daemon stays
+  // connected and happily serves a full tree, so the console used to show a
+  // green dot and live-looking strips for hardware that was not there.
+  online: true,
 });
 
 const subscribed = new Set();
@@ -268,6 +273,7 @@ function _detectDevice() {
     layout,
     sends,
     monitorPrefix: getMonitorPrefix(),
+    online: tree.get("/devices/0/DeviceOnline/value") !== false,
   };
   console.log("[store] device:", $state.snapshot(deviceInfo), "paths:", tree.size);
   console.log("[store] layout:", layout.derived ? "derived from tree" : "FALLBACK (x4)",
@@ -338,5 +344,6 @@ function _subscribeDefaults() {
     "/SampleRate/value", "/ClockSource/value",
     "/TotalDSPLoad/value", "/TotalPGMLoad/value", "/TotalMEMLoad/value",
     "/devices/0/DeviceName/value",
+    "/devices/0/DeviceOnline/value",
   ]);
 }

@@ -175,6 +175,9 @@ class MixerDaemon:
         self.helper_server: asyncio.Server | None = None
         self._metering = metering or NullMeter()
         self._last_meter: dict[str, float | bool] = {}  # delta detection
+        # Device presence. Starts True so a daemon that comes up with the unit
+        # attached behaves exactly as before; _check_device_presence() flips it.
+        self._device_online = True
 
         # Generate unique IDs matching real mixer engine format (hex UUIDs)
         import uuid
@@ -329,6 +332,15 @@ class MixerDaemon:
             if dsp_tick >= 50:
                 dsp_tick = 0
                 self._poll_dsp_load()
+                self._check_device_presence()
+
+            # A device that is gone has nothing to meter. Without this the
+            # meters keep running on whatever PipeWire relinked the capture
+            # stream to -- measured reading hdmi-stereo:monitor with the Apollo
+            # powered off, i.e. the console drew live meters for audio that
+            # never touched the Apollo.
+            if not self._device_online:
+                continue
 
             if not meter_cache:
                 continue
@@ -677,6 +689,52 @@ class MixerDaemon:
             current = self.state.get_value(path)
             if current is None or abs(float(current) - val) > 0.1:
                 self._push_to_clients(path, val)
+
+    def _check_device_presence(self):
+        """Track the Apollo appearing/disappearing and tell the console.
+
+        Powering the unit off used to be invisible here: DeviceOnline was
+        hardcoded True and never updated, so the console kept drawing live
+        strips and accepting writes that could only fail with ENODEV. Worse,
+        PipeWire relinks the orphaned loopbacks to the default node, so the
+        meters carried on moving -- driven by whatever else was playing.
+
+        Recovery is deliberately not attempted in-process. The hotplug hook
+        re-runs setup-apollo-io.sh and restarts this daemon when the unit comes
+        back, which re-establishes the loopbacks, the metering streams and the
+        hardware init in one known-good path rather than a partial re-open.
+        """
+        present = HardwareBackend.device_present()
+        if present == self._device_online:
+            return
+
+        self._device_online = present
+        if not present:
+            log.warning("Apollo disappeared (no /dev/ua_apollo*) — marking "
+                        "device offline, releasing the device node, "
+                        "suspending meters. Console controls will not reach "
+                        "hardware until it returns.")
+            # Drop the fd immediately. Keeping it open across an unplug and
+            # then being killed is what crashed the machine on 2026-08-01:
+            # __fput -> cdev_put -> kobject_put on a freed kobject, then every
+            # chrdev_open in the system spinning on cdev_lock. See
+            # HardwareBackend.close().
+            try:
+                if self.hw_router is not None:
+                    self.hw_router.backend.close()
+            except Exception as exc:                # never kill the pump
+                log.warning("releasing device node failed: %s", exc)
+            for meter in (self._metering, self._monitor_meter):
+                try:
+                    if meter is not None:
+                        meter.stop()
+                except Exception as exc:            # never kill the pump
+                    log.debug("meter stop failed: %s", exc)
+        else:
+            log.info("Apollo device node reappeared — the hotplug hook should "
+                     "restart this daemon; staying offline until it does.")
+
+        self._push_to_clients("/devices/0/DeviceOnline/value", present)
 
     def _push_to_clients(self, path: str, value):
         """Push a hardware readback change to helper tree and state tree.
