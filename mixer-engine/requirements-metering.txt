@@ -1,0 +1,18 @@
+# Software metering for the mixer daemon (metering.py).
+#
+# Separate from requirements.txt because this is a C extension: pip has to
+# compile it, and there is no distro package on Fedora. Install the build
+# prerequisites first or the pip install fails with a missing Python.h or
+# alsa/asoundlib.h:
+#
+#   Fedora/RHEL   sudo dnf install python3-devel alsa-lib-devel gcc
+#   Debian/Ubuntu sudo apt install python3-dev libasound2-dev gcc
+#
+# Then:
+#
+#   pip install -r mixer-engine/requirements-metering.txt
+#
+# Without it the daemon runs normally and every meter reads the -77 dB
+# silence floor; it logs which is the case at startup.
+
+pyalsaaudio>=0.10.0

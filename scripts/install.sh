@@ -196,6 +196,79 @@ detect_distro() {
 }
 
 # ================================================================
+# Step 2b: Python dependencies for the mixer daemon
+# ================================================================
+check_install_python_deps() {
+    header "Python dependencies"
+
+    # The daemon starts without these -- every import is guarded -- but the
+    # web console needs websockets, so a daemon without it serves only the
+    # TCP protocols and the console cannot connect.
+    local missing_py=()
+    python3 -c "import websockets" 2>/dev/null || missing_py+=("websockets")
+    python3 -c "import zeroconf"   2>/dev/null || missing_py+=("zeroconf")
+
+    if [ ${#missing_py[@]} -eq 0 ]; then
+        ok "websockets and zeroconf present"
+        STEP_STATUS[pydeps]="ok"
+        STEP_DETAIL[pydeps]="already installed"
+    else
+        info "Missing Python modules: ${missing_py[*]}"
+
+        # Distro packages first. Recent Fedora and Debian mark the system
+        # interpreter externally-managed (PEP 668), so pip into it fails
+        # outright; the packaged versions also get security updates.
+        local py_pkgs=()
+        for m in "${missing_py[@]}"; do py_pkgs+=("python3-$m"); done
+
+        local py_cmd=""
+        case "$PKG_MGR" in
+            dnf)    py_cmd="dnf install -y ${py_pkgs[*]}" ;;
+            apt)    py_cmd="apt-get install -y ${py_pkgs[*]}" ;;
+            pacman) py_cmd="pacman -S --noconfirm ${py_pkgs[*]}" ;;
+            zypper) py_cmd="zypper install -y ${py_pkgs[*]}" ;;
+        esac
+
+        local installed=0
+        if [ -n "$py_cmd" ]; then
+            read -rp "Install with: sudo $py_cmd ? [Y/n] " answer
+            if [[ ! "$answer" =~ ^[Nn] ]]; then
+                run_sudo $py_cmd && installed=1
+            fi
+        fi
+
+        if [ "$installed" -eq 0 ]; then
+            warn "Falling back to pip --user"
+            info "  pip3 install --user -r $PROJECT_DIR/mixer-engine/requirements.txt"
+            if pip3 install --user -r "$PROJECT_DIR/mixer-engine/requirements.txt" 2>/dev/null; then
+                installed=1
+            fi
+        fi
+
+        if [ "$installed" -eq 1 ]; then
+            ok "Python dependencies installed"
+            STEP_STATUS[pydeps]="ok"
+            STEP_DETAIL[pydeps]="installed: ${missing_py[*]}"
+        else
+            warn "Could not install: ${missing_py[*]}"
+            info "The daemon still runs; the web console will not connect without websockets."
+            STEP_STATUS[pydeps]="manual"
+            STEP_DETAIL[pydeps]="install manually: ${missing_py[*]}"
+        fi
+    fi
+
+    # Metering is deliberately not installed automatically: pyalsaaudio is a C
+    # extension with no Fedora package, so it needs a compiler and headers.
+    # Without it the daemon runs and every meter reads the silence floor.
+    if ! python3 -c "import alsaaudio" 2>/dev/null; then
+        info "Software metering is unavailable (pyalsaaudio not installed)."
+        info "  Fedora:  sudo dnf install python3-devel alsa-lib-devel gcc"
+        info "  Debian:  sudo apt install python3-dev libasound2-dev gcc"
+        info "  then:    pip3 install --user -r $PROJECT_DIR/mixer-engine/requirements-metering.txt"
+    fi
+}
+
+# ================================================================
 # Step 2: Check and install dependencies
 # ================================================================
 check_install_deps() {
@@ -1018,6 +1091,7 @@ echo ""
 
 detect_distro
 check_install_deps || true
+check_install_python_deps || true
 build_driver       || true
 setup_dkms         || true
 check_iommu        || true
@@ -1183,12 +1257,16 @@ fi
 header "Summary"
 
 ALL_OK=true
-for key in deps build dkms configs init daemon; do
+for key in deps pydeps build dkms configs init daemon; do
     status="${STEP_STATUS[$key]:-skipped}"
     case "$status" in
         ok)      echo -e "  ${GREEN}[OK]${NC}    $key" ;;
         fail)    echo -e "  ${RED}[FAIL]${NC}  $key${STEP_DETAIL[$key]:+ — ${STEP_DETAIL[$key]}}"; ALL_OK=false ;;
         skipped) echo -e "  ${YELLOW}[SKIP]${NC}  $key" ;;
+        # Set by the NixOS branch and by the Python step; without a case here
+        # those steps vanish from the summary rather than telling the user
+        # there is something left to do by hand.
+        manual)  echo -e "  ${YELLOW}[TODO]${NC}  $key${STEP_DETAIL[$key]:+ — ${STEP_DETAIL[$key]}}" ;;
     esac
 done
 [ -n "$AUDIO_VERIFIED" ] && echo -e "  ${GREEN}[OK]${NC}    audio test: $AUDIO_VERIFIED"

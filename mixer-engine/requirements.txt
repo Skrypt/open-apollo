@@ -1,0 +1,21 @@
+# Runtime dependencies for the Apollo mixer daemon.
+#
+# The daemon starts with none of these installed -- every import below is
+# guarded and degrades to a disabled feature rather than a crash -- but the
+# web console needs websockets, so in practice this file is the minimum for a
+# useful install.
+#
+#   pip install -r mixer-engine/requirements.txt
+#
+# See requirements-metering.txt for software metering, which needs system
+# build tools and is therefore kept separate.
+
+# Web console transport (ws_server.py). Without it the daemon logs that the
+# WebSocket server is unavailable and serves only the TCP protocols on
+# 4710/4720. Both the modern asyncio API and the 10.x API are handled.
+websockets>=10.0
+
+# Service discovery (bonjour.py), so UA Connect and the console can find the
+# daemon without being told a host. Optional: --no-bonjour, or simply not
+# installing it, disables announcement.
+zeroconf>=0.100.0
