@@ -663,31 +663,13 @@ def encode_aux_fader(db: float) -> float:
     return 10.0 ** (db / 20.0)
 
 
-def taper_to_db(tapered: float, min_db: float = -96.0, max_db: float = 0.0) -> float:
-    """Convert tapered 0.0-1.0 to dB using quadratic audio curve.
-
-    DEPRECATED: Use fader_tapered_to_db() for input/send/aux faders,
-    or preamp_tapered_to_db() for preamp gain. This old quadratic
-    approximation is kept for backwards compatibility only.
-    """
-    if tapered <= 0.0:
-        return -144.0  # silence
-    if tapered >= 1.0:
-        return max_db
-    # Quadratic taper: more resolution near 0 dB
-    return min_db + (max_db - min_db) * (tapered ** 2)
-
-
-def db_to_taper(db: float, min_db: float = -96.0, max_db: float = 0.0) -> float:
-    """Convert dB to tapered 0.0-1.0 using quadratic audio curve.
-
-    DEPRECATED: Inverse of taper_to_db.
-    """
-    if db <= min_db:
-        return 0.0
-    if db >= max_db:
-        return 1.0
-    return ((db - min_db) / (max_db - min_db)) ** 0.5
+# The quadratic taper_to_db()/db_to_taper() pair that used to live here was
+# removed: it had no callers and its curve matched nothing the hardware does
+# (tapered 0.5 → -72 dB, vs -13.5 dB on the real monitor curve below). It was
+# read as live code during a debugging session and sent that session chasing a
+# monitor-taper bug that does not exist. Use fader_tapered_to_db() for
+# input/send/aux faders, preamp_tapered_to_db() for preamp gain, and
+# monitor_tapered_to_hw() for the monitor/HP level.
 
 
 # ── Fader taper lookup table (input/send/aux) ──────────────────────────
