@@ -103,7 +103,15 @@ log "Output node: $OUTPUT_NODE"
 # Derived from the output node's channel count rather than hardcoded, so a
 # model with another layout falls through to "no virtual sinks" instead of
 # quietly writing audio to the wrong channels.
-VIRT_BASE="$(pw-dump 2>/dev/null | python3 -c "
+#
+# Retried, because the node reports audio.channels = 0 until it has negotiated
+# a format, which takes noticeably longer than the profile switch above. Read
+# it too early -- as this did, once, after a fixed sleep 1 -- and you get 0,
+# which maps to no VIRT_BASE, which silently generates a config with no
+# virtual sinks at all. That is how an x4-shaped config kept reappearing on an
+# x8p: not a stale file, but this regenerating it on every boot.
+read_virt_base() {
+    pw-dump 2>/dev/null | python3 -c "
 import json, sys
 want = '$OUTPUT_NODE'
 for obj in json.load(sys.stdin):
@@ -112,7 +120,16 @@ for obj in json.load(sys.stdin):
     ch = props.get('audio.channels')
     print({24: 8, 34: 18}.get(ch, ''))
     break
-" 2>/dev/null)"
+" 2>/dev/null
+}
+
+VIRT_BASE=""
+for _try in $(seq 1 15); do
+    VIRT_BASE="$(read_virt_base)"
+    [ -n "$VIRT_BASE" ] && break
+    sleep 1
+done
+[ -z "$VIRT_BASE" ] && log "Warning: output node never reported a known channel count after 15s"
 
 # S/PDIF sits immediately before VIRTUAL on the x4 (AUX6/7). The x8p playback
 # map has no S/PDIF entry at all -- MON, LINE 1-8, ADAT 1-8, VIRTUAL, CUE --
